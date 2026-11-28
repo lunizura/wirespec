@@ -21,9 +21,10 @@ _CPP_UNSIGNED_TYPE: dict[ScalarKind, str] = {
 
 
 def _cpp_comment_sanitize(text: str) -> str:
-    return "".join(
+    cleaned = "".join(
         " " if ch in ("\r", "\n") or ord(ch) < 0x20 or ord(ch) == 0x7F else ch for ch in text
     )
+    return cleaned.replace("??/", "?? /").rstrip(" \t\\")
 
 
 def _to_pascal(name: str) -> str:
