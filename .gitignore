@@ -1,0 +1,17 @@
+__pycache__/
+*.py[cod]
+*.egg-info/
+dist/
+build/
+.pytest_cache/
+.ruff_cache/
+*.exe
+*.obj
+*.pdb
+*.ilk
+*.out
+*.pcap
+*.pcapng
+!examples/samples/*.pcap
+!examples/samples/*.pcapng
+!examples/samples/*.ksy
