@@ -19,3 +19,9 @@ build/
 # Environment
 .env
 *.env
+
+# Secrets / local env (audit L: prevent accidental commit)
+.env.*
+!.env.example
+*.pem
+*.key
