@@ -146,6 +146,10 @@ def generate_python_codec(spec: WireSpec) -> str:
         f'FRAMING = "{spec.framing}"',
         f"MIN_HEADER_SIZE = {min_header_bytes}",
         f"TRAILER_SIZE = {trailer_bytes}",
+        "# Frames claiming more than this are rejected instead of being",
+        "# buffered forever; raise it if your protocol legitimately",
+        "# sends larger PDUs.",
+        "MAX_FRAME_SIZE = 16 * 1024 * 1024",
         "",
         "",
         "class Opcode(IntEnum):",
@@ -303,15 +307,18 @@ def generate_python_codec(spec: WireSpec) -> str:
 
     # StreamFramer
     lines.extend(["", "", "class StreamFramer:"])
-    lines.append("    def __init__(self) -> None:")
+    lines.append("    def __init__(self, max_frame_size: int = MAX_FRAME_SIZE) -> None:")
     lines.append("        self._buf = bytearray()")
+    lines.append("        self._start = 0")
+    lines.append("        self._max_frame_size = max_frame_size")
     lines.append("")
     lines.append("    @property")
     lines.append("    def pending_bytes(self) -> int:")
-    lines.append("        return len(self._buf)")
+    lines.append("        return len(self._buf) - self._start")
     lines.append("")
     lines.append("    def reset(self) -> None:")
     lines.append("        self._buf.clear()")
+    lines.append("        self._start = 0")
     lines.append("")
     lines.append("    def feed(self, chunk: bytes) -> list[DissectedPacket]:")
     if spec.transport == "tcp" and spec.framing == "length_prefix":
@@ -334,23 +341,34 @@ def generate_python_codec(spec: WireSpec) -> str:
         len_sz = SCALAR_BYTE_SIZE[tcp_len_field.kind]
         len_eff = tcp_len_field.endian or spec.endian
         len_fmt = ("<" if len_eff == Endian.LE else ">") + _STRUCT_CH[tcp_len_field.kind]
+        # Offset-based consumption: deleting each frame from the front
+        # of the bytearray (the old code) memmoved the whole remainder
+        # per frame, making stream reassembly quadratic.
         lines.append("        if chunk:")
         lines.append("            self._buf.extend(chunk)")
         lines.append("        out: list[DissectedPacket] = []")
-        lines.append(f"        while len(self._buf) >= {len_off + len_sz}:")
+        lines.append(f"        while len(self._buf) - self._start >= {len_off + len_sz}:")
         lines.append(
-            f'            raw_len = struct.unpack_from("{len_fmt}", self._buf, {len_off})[0]'
+            f'            raw_len = struct.unpack_from("{len_fmt}", self._buf, self._start + {len_off})[0]'
         )
         lines.append(f"            pdu_len = int(raw_len) + {tcp_len_field.length_bias}")
         lines.append(
             f"            if pdu_len < max({len_off + len_sz}, MIN_HEADER_SIZE + TRAILER_SIZE):"
         )
         lines.append('                raise ValueError("Invalid PDU length")')
-        lines.append("            if len(self._buf) < pdu_len:")
+        lines.append("            if pdu_len > self._max_frame_size:")
+        lines.append('                raise ValueError("PDU length exceeds MAX_FRAME_SIZE")')
+        lines.append("            if len(self._buf) - self._start < pdu_len:")
         lines.append("                break")
-        lines.append("            frame = bytes(self._buf[:pdu_len])")
-        lines.append("            del self._buf[:pdu_len]")
+        lines.append("            frame = bytes(self._buf[self._start : self._start + pdu_len])")
+        lines.append("            self._start += pdu_len")
         lines.append("            out.append(dissect_frame(frame))")
+        lines.append("        if self._start == len(self._buf):")
+        lines.append("            self._buf.clear()")
+        lines.append("            self._start = 0")
+        lines.append("        elif self._start >= 65536 and self._start * 2 >= len(self._buf):")
+        lines.append("            del self._buf[: self._start]")
+        lines.append("            self._start = 0")
         lines.append("        return out")
     else:
         lines.append("        if not chunk:")

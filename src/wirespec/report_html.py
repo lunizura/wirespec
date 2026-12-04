@@ -2,128 +2,78 @@ from __future__ import annotations
 
 import html
 import math
-import struct
 from typing import Any, Sequence
 
-from wirespec.errors import KsySchemaError, WireSpecError
-from wirespec.models import (
-    SCALAR_BYTE_SIZE,
-    UNSIGNED_INT_KINDS,
-    Endian,
-    ScalarKind,
-    WireSpec,
-    validate_spec,
+from wirespec.errors import WireSpecError
+from wirespec.models import WireSpec, validate_spec
+from wirespec.oracle import (
+    OracleResult,
+    _dissect_frame_unchecked,
+    _trailer_byte_size,
+    extract_timed_frames,
 )
-from wirespec.oracle import OracleResult, dissect_frame_py
 from wirespec.pcap_reader import FlowSession
+
+# Rendering caps: a report is for reading, not for mirroring the capture.
+# Without them a 20k-frame capture produced a 24 MB HTML file and a
+# single 2 MB frame a 9 MB hex dump.
+MAX_REPORT_FRAMES = 1000
+MAX_HEX_DUMP_BYTES = 4096
+MAX_FIELD_VALUE_CHARS = 512
+MAX_SVG_NODES = 128
+MAX_SVG_EDGES = 512
+MAX_SCHEMA_ROWS = 2048
 
 
 def _esc(val: Any) -> str:
-    return html.escape(str(val), quote=True)
+    # Strip C0/C1-style controls (incl. ESC) in addition to HTML-escaping:
+    # html.escape alone passes ESC through, so a hostile title or string
+    # field could inject terminal escapes when the report is cat-ed.
+    text = "".join(
+        ch if (ord(ch) >= 0x20 and ord(ch) != 0x7F) or ch in "\n\t" else "\ufffd" for ch in str(val)
+    )
+    return html.escape(text, quote=True)
 
 
 def _format_val(val: Any) -> str:
     if isinstance(val, (bytes, bytearray)):
-        return val.hex(" ")
+        text = val[: MAX_FIELD_VALUE_CHARS // 3].hex(" ")
+        if len(val) > MAX_FIELD_VALUE_CHARS // 3:
+            text += f" ... ({len(val)} bytes total)"
+        return text
     if isinstance(val, float):
         return f"{val:.4f}"
-    return str(val)
+    text = str(val)
+    if len(text) > MAX_FIELD_VALUE_CHARS:
+        text = text[:MAX_FIELD_VALUE_CHARS] + f"... ({len(text)} chars total)"
+    return text
 
 
 def _hex_ascii_dump(raw: bytes) -> str:
+    shown = raw[:MAX_HEX_DUMP_BYTES]
     lines: list[str] = []
-    for off in range(0, len(raw), 16):
-        chunk = raw[off : off + 16]
+    for off in range(0, len(shown), 16):
+        chunk = shown[off : off + 16]
         hex_part = " ".join(f"{b:02x}" for b in chunk).ljust(47)
         ascii_part = "".join(chr(b) if 0x20 <= b <= 0x7E else "." for b in chunk)
         lines.append(f"{off:04x}  {hex_part}  |{_esc(ascii_part)}|")
+    if len(raw) > MAX_HEX_DUMP_BYTES:
+        lines.append(f"... hex dump truncated at {MAX_HEX_DUMP_BYTES} of {len(raw)} bytes")
     return "\n".join(lines)
 
 
-def _extract_timed_frames(
-    spec: WireSpec, flows: Sequence[FlowSession]
-) -> list[tuple[int, str, str, str, bytes]]:
-    rows: list[tuple[int, str, str, str, bytes]] = []
-    matching_flows = [fl for fl in flows if fl.transport == spec.transport]
-    if spec.transport == "udp" or spec.framing == "datagram":
-        for flow in matching_flows:
-            c_ep = f"{flow.client_endpoint[0]}:{flow.client_endpoint[1]}"
-            s_ep = f"{flow.server_endpoint[0]}:{flow.server_endpoint[1]}"
-            for turn in flow.turns:
-                if not turn.data:
-                    continue
-                src, dst = (c_ep, s_ep) if turn.direction == "c2s" else (s_ep, c_ep)
-                rows.append((turn.ts_us, turn.direction, src, dst, turn.data))
-        rows.sort(key=lambda r: r[0])
-        return rows
-
-    # TCP length_prefix
-    len_off = 0
-    len_field = None
-    for hf in spec.header_fields:
-        if hf.role == "length":
-            len_field = hf
-            break
-        fsz = hf.fixed_byte_size()
-        if fsz is None:
-            raise KsySchemaError(
-                f"Variable-sized header field {hf.id!r} cannot precede length field"
-            )
-        len_off += fsz
-
-    if len_field is None:
-        return rows
-    if len_field.kind not in UNSIGNED_INT_KINDS:
-        raise KsySchemaError(f"Length field {len_field.id!r} must be an unsigned integer")
-
-    len_sz = SCALAR_BYTE_SIZE[len_field.kind]
-    len_ch_map: dict[ScalarKind, str] = {
-        ScalarKind.U8: "B",
-        ScalarKind.U16: "H",
-        ScalarKind.U32: "I",
-        ScalarKind.U64: "Q",
-    }
-    eff = len_field.endian or spec.endian
-    fmt = ("<" if eff == Endian.LE else ">") + len_ch_map[len_field.kind]
-
-    for flow in matching_flows:
-        c_ep = f"{flow.client_endpoint[0]}:{flow.client_endpoint[1]}"
-        s_ep = f"{flow.server_endpoint[0]}:{flow.server_endpoint[1]}"
-        for direction, stream in (("c2s", flow.c2s_stream), ("s2c", flow.s2c_stream)):
-            if not stream:
-                continue
-            src, dst = (c_ep, s_ep) if direction == "c2s" else (s_ep, c_ep)
-            turn_offsets: list[tuple[int, int]] = []
-            cur = 0
-            for t in flow.turns:
-                if t.direction == direction and t.data:
-                    turn_offsets.append((cur, t.ts_us))
-                    cur += len(t.data)
-            pos = 0
-            while pos + len_off + len_sz <= len(stream):
-                raw_len = struct.unpack_from(fmt, stream, pos + len_off)[0]
-                flen = int(raw_len) + len_field.length_bias
-                if flen < len_off + len_sz or pos + flen > len(stream):
-                    break
-                ts_us = turn_offsets[0][1] if turn_offsets else 0
-                for start_off, t_ts in turn_offsets:
-                    if start_off <= pos:
-                        ts_us = t_ts
-                    else:
-                        break
-                rows.append((ts_us, direction, src, dst, stream[pos : pos + flen]))
-                pos += flen
-    rows.sort(key=lambda r: r[0])
-    return rows
-
-
 def _render_state_svg(spec: WireSpec) -> str:
-    nodes: list[str] = [m.name for m in spec.messages]
-    for edge in spec.state_edges:
-        if edge.src_msg not in nodes:
-            nodes.append(edge.src_msg)
-        if edge.dst_msg not in nodes:
-            nodes.append(edge.dst_msg)
+    nodes: list[str] = []
+    seen: set[str] = set()
+    for name in [m.name for m in spec.messages] + [
+        name for edge in spec.state_edges for name in (edge.src_msg, edge.dst_msg)
+    ]:
+        if name not in seen and len(nodes) < MAX_SVG_NODES:
+            seen.add(name)
+            nodes.append(name)
+    rendered_edges = [
+        edge for edge in spec.state_edges if edge.src_msg in seen and edge.dst_msg in seen
+    ][:MAX_SVG_EDGES]
 
     if not nodes:
         return '<svg viewBox="0 0 600 120" width="100%" height="120"><text x="20" y="60" fill="#94a3b8">No message states defined</text></svg>'
@@ -150,7 +100,7 @@ def _render_state_svg(spec: WireSpec) -> str:
         "</defs>",
     ]
 
-    for edge in spec.state_edges:
+    for edge in rendered_edges:
         x1, y1 = coords[edge.src_msg]
         x2, y2 = coords[edge.dst_msg]
         if edge.src_msg == edge.dst_msg:
@@ -195,22 +145,48 @@ def generate_html_report(
     spec: WireSpec,
     flows: Sequence[FlowSession] = (),
     oracle: OracleResult | None = None,
+    *,
+    max_frames: int = MAX_REPORT_FRAMES,
 ) -> str:
     validate_spec(spec)
+    if isinstance(max_frames, bool) or not isinstance(max_frames, int) or max_frames < 0:
+        raise WireSpecError(f"max_frames must be a non-negative integer, got {max_frames!r}")
     title = spec.title or spec.id
     score_val = oracle.score if oracle is not None else spec.oracle_score
-    timed_rows = _extract_timed_frames(spec, flows)
+    extracted = extract_timed_frames(spec, flows, limit=max_frames)
+    timed_rows = extracted.frames
+
+    # Dissect rendered frames with one spec validation, capturing
+    # per-frame errors instead of aborting the report.
+    msg_by_op = {m.opcode: m for m in spec.messages}
+    trailer_sz = _trailer_byte_size(spec)
+    dissected_rows: list[dict[str, Any] | WireSpecError] = []
+    for timed in timed_rows:
+        try:
+            dissected_rows.append(_dissect_frame_unchecked(spec, timed.raw, msg_by_op, trailer_sz))
+        except WireSpecError as exc:
+            dissected_rows.append(exc)
 
     packet_cards: list[str] = []
-    for idx, (ts_us, direction, src, dst, raw) in enumerate(timed_rows, start=1):
+    for idx, timed in enumerate(timed_rows, start=1):
+        ts_us, direction, src, dst, raw = (
+            timed.ts_us,
+            timed.direction,
+            timed.src,
+            timed.dst,
+            timed.raw,
+        )
         dir_badge = "C2S &rarr;" if direction == "c2s" else "&larr; S2C"
         dir_cls = "dir-c2s" if direction == "c2s" else "dir-s2c"
         tree_rows: list[str] = []
         op_label = "unknown"
         msg_label = "unparsed"
         err_note = ""
+        dissected_or_err = dissected_rows[idx - 1]
         try:
-            dissected = dissect_frame_py(spec, raw)
+            if isinstance(dissected_or_err, WireSpecError):
+                raise dissected_or_err
+            dissected = dissected_or_err
             if dissected["opcode"] is not None:
                 op_label = f"0x{int(dissected['opcode']):02x}"
             msg_label = dissected["message"] or "unknown"
@@ -266,6 +242,25 @@ def generate_html_report(
             f"<td>{_esc(tf.kind.value)}</td><td>{_esc(tf.role)}</td></tr>"
         )
 
+    if len(schema_rows) > MAX_SCHEMA_ROWS:
+        schema_rows = schema_rows[:MAX_SCHEMA_ROWS] + [
+            f'<tr><td colspan="4">... schema table truncated at {MAX_SCHEMA_ROWS} rows</td></tr>'
+        ]
+
+    frames_note = ""
+    if extracted.total > len(timed_rows) or extracted.truncated:
+        frames_note = (
+            f'<p style="color:#94a3b8">Showing first {len(timed_rows)} of '
+            f"{extracted.total} frames"
+            + (" (scan truncated; more frames may exist)" if extracted.truncated else "")
+            + ".</p>"
+        )
+    if extracted.framing_errors:
+        frames_note += (
+            f'<p style="color:#fca5a5">{extracted.framing_errors} stream(s) '
+            "abandoned on invalid framing.</p>"
+        )
+
     oracle_pills = ""
     if oracle is not None:
         g1 = "PASS" if oracle.gate1_passed else "FAIL"
@@ -282,6 +277,7 @@ def generate_html_report(
 <head>
 <meta charset="utf-8"/>
 <meta name="viewport" content="width=device-width, initial-scale=1"/>
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:; base-uri 'none'; form-action 'none'"/>
 <title>{_esc(title)} — wirespec Inspector</title>
 <style>
   :root {{
@@ -330,7 +326,7 @@ def generate_html_report(
       <span class="pill">Endian: {_esc(spec.endian.value.upper())}</span>
       <span class="pill">Framing: {_esc(spec.framing)}</span>
       <span class="pill">Messages: {len(spec.messages)}</span>
-      <span class="pill">Frames: {len(timed_rows)}</span>
+      <span class="pill">Frames: {extracted.total}</span>
       {oracle_pills}
     </div>
   </div>
@@ -347,6 +343,7 @@ def generate_html_report(
       <button class="btn" type="button" onclick="filterDir('c2s')">Client &rarr; Server</button>
       <button class="btn" type="button" onclick="filterDir('s2c')">Server &rarr; Client</button>
     </div>
+    {frames_note}
     {"".join(packet_cards) if packet_cards else '<p style="color:#94a3b8">No captured frames provided.</p>'}
   </div>
 

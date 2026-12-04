@@ -8,6 +8,18 @@ from typing import Literal, Sequence
 
 from wirespec.errors import PcapFormatError
 
+# Resource caps for untrusted captures. The byte cap is enforced while
+# streaming the file in (never read_bytes() on an unbounded file); the
+# record/flow caps stop a small file of tiny packets from amplifying
+# into tens of millions of Python objects.
+MAX_CAPTURE_BYTES = 512 * 1024 * 1024
+MAX_PACKETS = 2_000_000
+MAX_FLOWS = 100_000
+MAX_PCAPNG_INTERFACES = 1024
+MAX_PCAPNG_BLOCKS = 4_000_000
+MAX_VLAN_TAGS = 8
+MAX_IPV6_EXT_HEADERS = 16
+
 _PCAP_LE_US = b"\xd4\xc3\xb2\xa1"
 _PCAP_LE_NS = b"\x4d\x3c\xb2\xa1"
 _PCAP_BE_US = b"\xa1\xb2\xc3\xd4"
@@ -54,8 +66,10 @@ def _decode_link_packet(pkt: bytes, linktype: int, ts_us: int) -> PacketRecord |
             return None
         ethertype = struct.unpack_from(">H", pkt, 12)[0]
         ip_off = 14
+        vlan_tags = 0
         while ethertype in (0x8100, 0x88A8):
-            if len(pkt) < ip_off + 4:
+            vlan_tags += 1
+            if vlan_tags > MAX_VLAN_TAGS or len(pkt) < ip_off + 4:
                 return None
             ethertype = struct.unpack_from(">H", pkt, ip_off + 2)[0]
             ip_off += 4
@@ -67,6 +81,21 @@ def _decode_link_packet(pkt: bytes, linktype: int, ts_us: int) -> PacketRecord |
         if len(pkt) < 4:
             return None
         ip_off = 4
+    elif linktype == 113:
+        # Linux cooked capture v1 (tcpdump -i any): 16-byte header,
+        # protocol (ethertype) is the last 2 bytes.
+        if len(pkt) < 16:
+            return None
+        if struct.unpack_from(">H", pkt, 14)[0] not in (0x0800, 0x86DD):
+            return None
+        ip_off = 16
+    elif linktype == 276:
+        # Linux cooked capture v2: 20-byte header, protocol first.
+        if len(pkt) < 20:
+            return None
+        if struct.unpack_from(">H", pkt, 0)[0] not in (0x0800, 0x86DD):
+            return None
+        ip_off = 20
     else:
         raise PcapFormatError(f"Unsupported linktype: {linktype}")
 
@@ -82,6 +111,12 @@ def _decode_link_packet(pkt: bytes, linktype: int, ts_us: int) -> PacketRecord |
             return None
         ip_total_len = struct.unpack_from(">H", pkt, ip_off + 2)[0]
         if ip_total_len < ihl:
+            return None
+        frag_field = struct.unpack_from(">H", pkt, ip_off + 6)[0]
+        if frag_field & 0x2000 or frag_field & 0x1FFF:
+            # IP fragment (MF set or non-zero offset): the L4 header is
+            # not reliably present, so skip rather than misparse payload
+            # bytes as a TCP/UDP header. No IP reassembly is attempted.
             return None
         # CRITICAL IPv4 TRAILER CLAMP: strips Ethernet 60-byte minimum-frame zero padding
         end_off = min(len(pkt), ip_off + ip_total_len)
@@ -100,7 +135,27 @@ def _decode_link_packet(pkt: bytes, linktype: int, ts_us: int) -> PacketRecord |
         src_ip = socket.inet_ntop(socket.AF_INET6, pkt[ip_off + 8 : ip_off + 24])
         dst_ip = socket.inet_ntop(socket.AF_INET6, pkt[ip_off + 24 : ip_off + 40])
         end_off = min(len(pkt), ip_off + 40 + payload_len)
-        l4 = pkt[ip_off + 40 : end_off]
+        l4_off = ip_off + 40
+        # Walk extension headers (hop-by-hop, routing, destination
+        # options, AH) to the real upper-layer protocol. Fragment
+        # headers are skipped like IPv4 fragments: no reassembly.
+        ext_seen = 0
+        while proto_num in (0, 43, 44, 51, 60):
+            ext_seen += 1
+            if ext_seen > MAX_IPV6_EXT_HEADERS or proto_num == 44:
+                return None
+            if l4_off + 2 > end_off:
+                return None
+            next_proto = pkt[l4_off]
+            if proto_num == 51:  # AH: length in 4-byte units minus 2
+                ext_len = (pkt[l4_off + 1] + 2) * 4
+            else:  # length in 8-byte units excluding the first 8
+                ext_len = (pkt[l4_off + 1] + 1) * 8
+            if ext_len < 8 or l4_off + ext_len > end_off:
+                return None
+            proto_num = next_proto
+            l4_off += ext_len
+        l4 = pkt[l4_off:end_off]
     else:
         return None
 
@@ -167,7 +222,11 @@ def _parse_classic_pcap(data: bytes) -> list[PacketRecord]:
 
     records: list[PacketRecord] = []
     pos = 24
+    packet_count = 0
     while pos < len(data):
+        packet_count += 1
+        if packet_count > MAX_PACKETS:
+            raise PcapFormatError(f"Capture exceeds the {MAX_PACKETS}-packet cap")
         if pos + 16 > len(data):
             raise PcapFormatError(f"Truncated .pcap packet header at offset {pos}")
         ts_sec, ts_sub, incl_len, _orig_len = struct.unpack_from(endian + "IIII", data, pos)
@@ -183,21 +242,65 @@ def _parse_classic_pcap(data: bytes) -> list[PacketRecord]:
     return records
 
 
+def _pcapng_ts_to_us(ts: int, tsresol: int) -> int:
+    """Convert an EPB timestamp in interface resolution units to us.
+
+    if_tsresol: high bit clear means 10**-v seconds per tick, high bit
+    set means 2**-(v & 0x7F) seconds per tick. Default (absent) is 6.
+    """
+    if tsresol & 0x80:
+        power = tsresol & 0x7F
+        if power > 63:
+            raise PcapFormatError(f"Invalid if_tsresol power-of-two exponent {power}")
+        return (ts * 1_000_000) >> power
+    if tsresol > 18:
+        raise PcapFormatError(f"Invalid if_tsresol decimal exponent {tsresol}")
+    if tsresol <= 6:
+        return ts * (10 ** (6 - tsresol))
+    return ts // (10 ** (tsresol - 6))
+
+
+def _parse_pcapng_idb_options(data: bytes, pos: int, total_len: int, endian: str) -> int:
+    """Return the if_tsresol byte from an IDB options area (default 6)."""
+    tsresol = 6
+    opt_pos = pos + 16
+    opt_end = pos + total_len - 4
+    while opt_pos + 4 <= opt_end:
+        code, length = struct.unpack_from(endian + "HH", data, opt_pos)
+        opt_pos += 4
+        if code == 0:
+            break
+        if opt_pos + length > opt_end:
+            raise PcapFormatError(f"Truncated IDB option {code} at offset {opt_pos}")
+        if code == 9 and length >= 1:  # if_tsresol
+            tsresol = data[opt_pos]
+        opt_pos += (length + 3) & ~3
+    return tsresol
+
+
 def _parse_pcapng(data: bytes) -> list[PacketRecord]:
     if len(data) < 28 or data[:4] != _PCAPNG_SHB:
         raise PcapFormatError("Invalid .pcapng header (expected Section Header Block)")
 
     pos = 0
     endian = "<"
-    iface_linktypes: list[int] = []
+    # (linktype, if_tsresol) per interface, reset at each section.
+    interfaces: list[tuple[int, int]] = []
     records: list[PacketRecord] = []
+    block_count = 0
+    packet_count = 0
 
     while pos < len(data):
+        block_count += 1
+        if block_count > MAX_PCAPNG_BLOCKS:
+            raise PcapFormatError(f"Capture exceeds the {MAX_PCAPNG_BLOCKS}-block cap")
         if pos + 12 > len(data):
             raise PcapFormatError(f"Truncated .pcapng block header at offset {pos}")
 
         raw_type = data[pos : pos + 4]
         if raw_type == _PCAPNG_SHB:
+            if pos + 16 > len(data):
+                raise PcapFormatError(f"Truncated .pcapng SHB at offset {pos}")
             bom = struct.unpack_from("<I", data, pos + 8)[0]
             if bom == 0x1A2B3C4D:
                 endian = "<"
@@ -205,10 +308,10 @@ def _parse_pcapng(data: bytes) -> list[PacketRecord]:
                 endian = ">"
             else:
                 raise PcapFormatError(f"Invalid .pcapng byte-order magic: 0x{bom:08x}")
-            iface_linktypes = []
+            interfaces = []
 
         block_type, total_len = struct.unpack_from(endian + "II", data, pos)
-        if total_len < 12 or pos + total_len > len(data):
+        if total_len < 12 or total_len % 4 != 0 or pos + total_len > len(data):
             raise PcapFormatError(f"Invalid .pcapng block total_len={total_len} at offset {pos}")
         if block_type == 0x0A0D0D0A and total_len < 28:
             raise PcapFormatError(
@@ -223,30 +326,56 @@ def _parse_pcapng(data: bytes) -> list[PacketRecord]:
         if block_type == 0x00000001:  # IDB
             if total_len < 20:
                 raise PcapFormatError(f"Truncated IDB block at offset {pos}")
+            if len(interfaces) >= MAX_PCAPNG_INTERFACES:
+                raise PcapFormatError(f"Capture exceeds the {MAX_PCAPNG_INTERFACES}-interface cap")
             linktype = struct.unpack_from(endian + "H", data, pos + 8)[0]
-            iface_linktypes.append(linktype)
+            tsresol = _parse_pcapng_idb_options(data, pos, total_len, endian)
+            interfaces.append((linktype, tsresol))
         elif block_type == 0x00000006:  # EPB
+            packet_count += 1
+            if packet_count > MAX_PACKETS:
+                raise PcapFormatError(f"Capture exceeds the {MAX_PACKETS}-packet cap")
             if total_len < 32:
                 raise PcapFormatError(f"Truncated EPB block at offset {pos}")
             iface_id, ts_hi, ts_lo, cap_len, _orig_len = struct.unpack_from(
                 endian + "IIIII", data, pos + 8
             )
-            if iface_id >= len(iface_linktypes):
+            if iface_id >= len(interfaces):
                 raise PcapFormatError(f"EPB references unknown interface_id={iface_id}")
             if 28 + cap_len > total_len - 4:
                 raise PcapFormatError(f"EPB cap_len={cap_len} exceeds block bounds at {pos}")
             pkt = data[pos + 28 : pos + 28 + cap_len]
-            ts_us = (ts_hi << 32) | ts_lo
-            rec = _decode_link_packet(pkt, iface_linktypes[iface_id], ts_us)
+            linktype, tsresol = interfaces[iface_id]
+            ts_us = _pcapng_ts_to_us((ts_hi << 32) | ts_lo, tsresol)
+            rec = _decode_link_packet(pkt, linktype, ts_us)
+            if rec is not None:
+                records.append(rec)
+        elif block_type == 0x00000003:  # SPB (simple packet, no timestamp)
+            packet_count += 1
+            if packet_count > MAX_PACKETS:
+                raise PcapFormatError(f"Capture exceeds the {MAX_PACKETS}-packet cap")
+            if total_len < 16:
+                raise PcapFormatError(f"Truncated SPB block at offset {pos}")
+            if not interfaces:
+                raise PcapFormatError("SPB block before any interface description")
+            orig_len = struct.unpack_from(endian + "I", data, pos + 8)[0]
+            capacity = total_len - 16
+            cap_len = min(orig_len, capacity)
+            pkt = data[pos + 12 : pos + 12 + cap_len]
+            rec = _decode_link_packet(pkt, interfaces[0][0], 0)
             if rec is not None:
                 records.append(rec)
 
-        pos += (total_len + 3) & ~3
+        pos += total_len
 
     return records
 
 
 def read_pcap_bytes(data: bytes) -> list[PacketRecord]:
+    if len(data) > MAX_CAPTURE_BYTES:
+        raise PcapFormatError(
+            f"Capture is {len(data)} bytes, over the {MAX_CAPTURE_BYTES}-byte cap"
+        )
     if len(data) < 4:
         raise PcapFormatError("Capture data is too short")
     magic = data[:4]
@@ -258,8 +387,22 @@ def read_pcap_bytes(data: bytes) -> list[PacketRecord]:
 
 
 def read_pcap_packets(path: Path | str) -> list[PacketRecord]:
-    data = Path(path).read_bytes()
-    return read_pcap_bytes(data)
+    # Stream in chunks and stop at the cap instead of read_bytes() on an
+    # unbounded file (a multi-GB "capture" must fail fast, not OOM).
+    chunks: list[bytes] = []
+    total = 0
+    with Path(path).open("rb") as fh:
+        while True:
+            chunk = fh.read(1024 * 1024)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > MAX_CAPTURE_BYTES:
+                raise PcapFormatError(
+                    f"Capture file exceeds the {MAX_CAPTURE_BYTES}-byte cap: {path}"
+                )
+            chunks.append(chunk)
+    return read_pcap_bytes(b"".join(chunks))
 
 
 def _unwrap_seq(seq: int, ref_seq: int) -> int:
@@ -291,6 +434,13 @@ def _reassemble_tcp_direction(
         payload = p.payload
         if next_seq is None:
             next_seq = seq
+        elif seq > next_seq:
+            # Sequence gap: bytes are missing from the capture. Truncate
+            # the stream here instead of silently splicing across the
+            # hole, which would present corrupt framing as valid data.
+            # (Segments are seq-sorted, so a later retransmit that fills
+            # the gap has already been ordered before this point.)
+            break
         elif seq < next_seq:
             overlap = next_seq - seq
             if overlap >= len(payload):
@@ -336,6 +486,8 @@ def reassemble_flows(
         ep_b = (pkt.dst_ip, pkt.dst_port)
         lo, hi = (ep_a, ep_b) if ep_a <= ep_b else (ep_b, ep_a)
         key = (pkt.proto, lo, hi)
+        if key not in grouped and len(grouped) >= MAX_FLOWS:
+            raise PcapFormatError(f"Capture exceeds the {MAX_FLOWS}-flow cap")
         grouped.setdefault(key, []).append(pkt)
 
     sessions: list[FlowSession] = []

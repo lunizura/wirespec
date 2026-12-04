@@ -9,7 +9,24 @@ from typing import Any, Literal
 
 from wirespec.errors import KsySchemaError
 
-_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+# Resource caps for untrusted specs. A spec is a schema, not a data file:
+# anything past these bounds is treated as hostile/corrupt rather than
+# letting codegen, synthesis, or validation amplify it into gigabytes of
+# generated code or synthesized frames.
+MAX_SPEC_TEXT_BYTES = 16 * 1024 * 1024
+MAX_IDENT_LEN = 128
+MAX_TITLE_LEN = 1024
+MAX_MESSAGES = 4096
+MAX_FIELDS_PER_SCOPE = 1024
+MAX_TOTAL_FIELDS = 16384
+MAX_ENUMS = 256
+MAX_ENUM_ENTRIES = 8192
+MAX_STATE_EDGES = 8192
+MAX_CONTENTS_BYTES = 4096
+MAX_FIXED_FIELD_SIZE = 16 * 1024 * 1024
+MAX_LENGTH_BIAS = 16 * 1024 * 1024
+
+_IDENT_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 _RESERVED_KW = frozenset(
     set(keyword.kwlist)
     | {
@@ -150,7 +167,15 @@ _RESERVED_MSG_PASCAL = frozenset(
 
 
 def is_valid_ident(name: str) -> bool:
-    return isinstance(name, str) and bool(_IDENT_RE.match(name)) and name not in _RESERVED_KW
+    # fullmatch, not match+$: "$" also matches just before a trailing
+    # newline, which would let "opcode\n" through as an identifier and
+    # break (or smuggle lines into) every generated dissector.
+    return (
+        isinstance(name, str)
+        and 0 < len(name) <= MAX_IDENT_LEN
+        and _IDENT_RE.fullmatch(name) is not None
+        and name not in _RESERVED_KW
+    )
 
 
 def to_pascal(name: str) -> str:
@@ -222,6 +247,32 @@ INTEGER_KINDS: frozenset[ScalarKind] = frozenset(
 VALID_ROLES: frozenset[str] = frozenset({"normal", "magic", "length", "opcode", "seq", "crc32"})
 
 
+def _require_dict(val: Any, context: str) -> dict[str, Any]:
+    if not isinstance(val, dict):
+        raise KsySchemaError(f"{context} must be an object, got {type(val).__name__}")
+    return val
+
+
+def _require_list(val: Any, context: str) -> list[Any]:
+    if not isinstance(val, list):
+        raise KsySchemaError(f"{context} must be a list, got {type(val).__name__}")
+    return val
+
+
+def _require_str(val: Any, context: str) -> str:
+    if not isinstance(val, str):
+        raise KsySchemaError(f"{context} must be a string, got {type(val).__name__}")
+    return val
+
+
+def _require_int(val: Any, context: str) -> int:
+    # bool is an int subclass and float truncation (int(1.9) == 1) would
+    # silently rewrite opcodes/ports; both are rejected, never coerced.
+    if isinstance(val, bool) or not isinstance(val, int):
+        raise KsySchemaError(f"{context} must be an integer, got {val!r}")
+    return val
+
+
 @dataclass
 class FieldSpec:
     id: str
@@ -256,15 +307,33 @@ class FieldSpec:
 
     @classmethod
     def from_dict(cls, d: dict[str, Any]) -> FieldSpec:
+        _require_dict(d, "field")
+        if "id" not in d or "kind" not in d:
+            raise KsySchemaError(f"Field object must define 'id' and 'kind': {sorted(d)!r}")
+        raw_contents = d.get("contents")
+        contents: list[int] | None = None
+        if raw_contents is not None:
+            contents = [
+                _require_int(x, "field contents entry")
+                for x in _require_list(raw_contents, "field contents")
+            ]
+        raw_size = d.get("size")
+        if raw_size is not None and not isinstance(raw_size, (int, str)):
+            raise KsySchemaError(f"Field size must be an integer or string, got {raw_size!r}")
+        if isinstance(raw_size, bool):
+            raise KsySchemaError(f"Field size must not be a boolean, got {raw_size!r}")
+        raw_endian = d.get("endian")
         return cls(
-            id=str(d["id"]),
-            kind=ScalarKind(d["kind"]),
-            endian=Endian(d["endian"]) if d.get("endian") else None,
-            size=d.get("size"),
-            contents=[int(x) for x in d["contents"]] if d.get("contents") is not None else None,
-            enum_name=str(d["enum_name"]) if d.get("enum_name") else None,
-            role=d.get("role", "normal"),
-            length_bias=int(d.get("length_bias", 0)),
+            id=_require_str(d["id"], "field id"),
+            kind=ScalarKind(_require_str(d["kind"], "field kind")),
+            endian=Endian(_require_str(raw_endian, "field endian")) if raw_endian else None,
+            size=raw_size,
+            contents=contents,
+            enum_name=(
+                _require_str(d["enum_name"], "field enum_name") if d.get("enum_name") else None
+            ),
+            role=_require_str(d.get("role", "normal"), "field role"),  # type: ignore[arg-type]
+            length_bias=_require_int(d.get("length_bias", 0), "field length_bias"),
         )
 
 
@@ -289,11 +358,16 @@ class MessageSpec:
 
     @classmethod
     def from_dict(cls, d: dict[str, Any]) -> MessageSpec:
+        _require_dict(d, "message")
+        if "opcode" not in d or "name" not in d:
+            raise KsySchemaError(f"Message object must define 'opcode' and 'name': {sorted(d)!r}")
         return cls(
-            opcode=int(d["opcode"]),
-            name=str(d["name"]),
-            direction=d.get("direction", "both"),
-            fields=[FieldSpec.from_dict(x) for x in d.get("fields", [])],
+            opcode=_require_int(d["opcode"], "message opcode"),
+            name=_require_str(d["name"], "message name"),
+            direction=_require_str(d.get("direction", "both"), "message direction"),  # type: ignore[arg-type]
+            fields=[
+                FieldSpec.from_dict(x) for x in _require_list(d.get("fields", []), "message fields")
+            ],
         )
 
 
@@ -308,7 +382,16 @@ class StateEdge:
 
     @classmethod
     def from_dict(cls, d: dict[str, Any]) -> StateEdge:
-        return cls(src_msg=str(d["src_msg"]), dst_msg=str(d["dst_msg"]), count=int(d["count"]))
+        _require_dict(d, "state edge")
+        if not {"src_msg", "dst_msg", "count"} <= set(d):
+            raise KsySchemaError(
+                f"State edge must define 'src_msg', 'dst_msg' and 'count': {sorted(d)!r}"
+            )
+        return cls(
+            src_msg=_require_str(d["src_msg"], "state edge src_msg"),
+            dst_msg=_require_str(d["dst_msg"], "state edge dst_msg"),
+            count=_require_int(d["count"], "state edge count"),
+        )
 
 
 @dataclass
@@ -347,28 +430,58 @@ class WireSpec:
 
     @classmethod
     def from_dict(cls, d: dict[str, Any]) -> WireSpec:
+        _require_dict(d, "WireSpec")
+        if "id" not in d:
+            raise KsySchemaError("WireSpec object must define 'id'")
         try:
-            raw_enums = d.get("enums", {})
-            enums: dict[str, dict[int, str]] = {
-                str(ename): {
-                    int(k, 0) if isinstance(k, str) else int(k): str(v) for k, v in m.items()
-                }
-                for ename, m in raw_enums.items()
-            }
+            raw_enums = _require_dict(d.get("enums", {}), "enums")
+            enums: dict[str, dict[int, str]] = {}
+            for ename, mapping in raw_enums.items():
+                _require_str(ename, "enum name")
+                parsed: dict[int, str] = {}
+                for k, v in _require_dict(mapping, f"enum {ename!r}").items():
+                    if isinstance(k, str):
+                        try:
+                            ik = int(k, 0)
+                        except ValueError as exc:
+                            raise KsySchemaError(
+                                f"Enum {ename!r} key {k!r} is not an integer"
+                            ) from exc
+                    else:
+                        ik = _require_int(k, f"enum {ename!r} key")
+                    parsed[ik] = _require_str(v, f"enum {ename!r} entry")
+                enums[ename] = parsed
+            raw_score = d.get("oracle_score", 0.0)
+            if isinstance(raw_score, bool) or not isinstance(raw_score, (int, float)):
+                raise KsySchemaError(f"oracle_score must be a number, got {raw_score!r}")
             return cls(
-                id=str(d["id"]),
-                title=str(d.get("title", "")),
-                transport=d.get("transport", "tcp"),
-                default_port=int(d.get("default_port", 27015)),
-                endian=Endian(d.get("endian", "le")),
-                framing=d.get("framing", "length_prefix"),
-                header_fields=[FieldSpec.from_dict(x) for x in d.get("header_fields", [])],
-                trailer_fields=[FieldSpec.from_dict(x) for x in d.get("trailer_fields", [])],
+                id=_require_str(d["id"], "spec id"),
+                title=_require_str(d.get("title", ""), "spec title"),
+                transport=_require_str(d.get("transport", "tcp"), "transport"),  # type: ignore[arg-type]
+                default_port=_require_int(d.get("default_port", 27015), "default_port"),
+                endian=Endian(_require_str(d.get("endian", "le"), "endian")),
+                framing=_require_str(d.get("framing", "length_prefix"), "framing"),  # type: ignore[arg-type]
+                header_fields=[
+                    FieldSpec.from_dict(x)
+                    for x in _require_list(d.get("header_fields", []), "header_fields")
+                ],
+                trailer_fields=[
+                    FieldSpec.from_dict(x)
+                    for x in _require_list(d.get("trailer_fields", []), "trailer_fields")
+                ],
                 enums=enums,
-                messages=[MessageSpec.from_dict(x) for x in d.get("messages", [])],
-                state_edges=[StateEdge.from_dict(x) for x in d.get("state_edges", [])],
-                oracle_score=float(d.get("oracle_score", 0.0)),
+                messages=[
+                    MessageSpec.from_dict(x)
+                    for x in _require_list(d.get("messages", []), "messages")
+                ],
+                state_edges=[
+                    StateEdge.from_dict(x)
+                    for x in _require_list(d.get("state_edges", []), "state_edges")
+                ],
+                oracle_score=float(raw_score),
             )
+        except KsySchemaError:
+            raise
         except (KeyError, TypeError, ValueError) as exc:
             raise KsySchemaError(f"Invalid WireSpec dictionary: {exc}") from exc
 
@@ -377,9 +490,18 @@ class WireSpec:
 
     @classmethod
     def from_json(cls, text: str) -> WireSpec:
+        if len(text) > MAX_SPEC_TEXT_BYTES:
+            raise KsySchemaError(
+                f"WireSpec JSON is {len(text)} chars, over the {MAX_SPEC_TEXT_BYTES}-char cap"
+            )
         try:
             data = json.loads(text)
         except json.JSONDecodeError as exc:
+            raise KsySchemaError(f"Invalid WireSpec JSON: {exc}") from exc
+        except (RecursionError, ValueError) as exc:
+            # Deeply nested arrays/objects exhaust the decoder stack and
+            # >4300-digit integers trip the int-string conversion limit;
+            # both are malformed-spec errors, not crashes.
             raise KsySchemaError(f"Invalid WireSpec JSON: {exc}") from exc
         if not isinstance(data, dict):
             raise KsySchemaError("WireSpec JSON root must be an object")
@@ -404,6 +526,12 @@ def _validate_field(
         _check_ident(f.enum_name, f"{context}.{f.id}.enum_name")
     if isinstance(f.length_bias, bool) or not isinstance(f.length_bias, int):
         raise KsySchemaError(f"Invalid length_bias {f.length_bias!r} on field {context}.{f.id}")
+    if abs(f.length_bias) > MAX_LENGTH_BIAS:
+        raise KsySchemaError(
+            f"length_bias {f.length_bias} on field {context}.{f.id} exceeds "
+            f"the +/-{MAX_LENGTH_BIAS} cap (frame-size scale; larger values "
+            "overflow generated Lua/C++ literals)"
+        )
 
     if f.role == "length" and f.kind not in UNSIGNED_INT_KINDS:
         raise KsySchemaError(
@@ -421,6 +549,11 @@ def _validate_field(
     if isinstance(f.size, int):
         if f.size < 0:
             raise KsySchemaError(f"Negative size {f.size} on field {context}.{f.id}")
+        if f.size > MAX_FIXED_FIELD_SIZE:
+            raise KsySchemaError(
+                f"Fixed size {f.size} on field {context}.{f.id} exceeds "
+                f"the {MAX_FIXED_FIELD_SIZE}-byte cap"
+            )
     elif isinstance(f.size, str):
         if f.size != "eos":
             ref_field = scope_declared.get(f.size)
@@ -441,6 +574,12 @@ def _validate_field(
     if f.contents is not None:
         if not isinstance(f.contents, list) or len(f.contents) == 0:
             raise KsySchemaError(f"Field {context}.{f.id} contents must be a non-empty byte list")
+        if len(f.contents) > MAX_CONTENTS_BYTES:
+            raise KsySchemaError(
+                f"Field {context}.{f.id} contents is {len(f.contents)} bytes, "
+                f"over the {MAX_CONTENTS_BYTES}-byte cap (codegen emits a "
+                "per-byte check for magic contents)"
+            )
         for b in f.contents:
             if isinstance(b, bool) or not isinstance(b, int) or not (0 <= b <= 255):
                 raise KsySchemaError(f"Invalid byte {b!r} in contents of field {context}.{f.id}")
@@ -461,6 +600,34 @@ def _validate_field(
 
 def validate_spec(spec: WireSpec) -> None:
     _check_ident(spec.id, "spec.id")
+    if not isinstance(spec.title, str) or len(spec.title) > MAX_TITLE_LEN:
+        raise KsySchemaError(f"spec.title must be a string of at most {MAX_TITLE_LEN} chars")
+    if len(spec.messages) > MAX_MESSAGES:
+        raise KsySchemaError(f"spec has {len(spec.messages)} messages, over the {MAX_MESSAGES} cap")
+    if len(spec.header_fields) > MAX_FIELDS_PER_SCOPE:
+        raise KsySchemaError("spec.header_fields exceeds the per-scope field cap")
+    if len(spec.trailer_fields) > MAX_FIELDS_PER_SCOPE:
+        raise KsySchemaError("spec.trailer_fields exceeds the per-scope field cap")
+    total_fields = (
+        len(spec.header_fields)
+        + len(spec.trailer_fields)
+        + sum(len(m.fields) for m in spec.messages)
+    )
+    if total_fields > MAX_TOTAL_FIELDS:
+        raise KsySchemaError(f"spec has {total_fields} fields, over the {MAX_TOTAL_FIELDS} cap")
+    if len(spec.enums) > MAX_ENUMS:
+        raise KsySchemaError(f"spec has {len(spec.enums)} enums, over the {MAX_ENUMS} cap")
+    if len(spec.state_edges) > MAX_STATE_EDGES:
+        raise KsySchemaError(
+            f"spec has {len(spec.state_edges)} state edges, over the {MAX_STATE_EDGES} cap"
+        )
+    for edge in spec.state_edges:
+        _check_ident(edge.src_msg, "state_edges.src_msg")
+        _check_ident(edge.dst_msg, "state_edges.dst_msg")
+        if isinstance(edge.count, bool) or not isinstance(edge.count, int) or edge.count < 0:
+            raise KsySchemaError(
+                f"State edge count must be a non-negative integer, got {edge.count!r}"
+            )
     if (
         isinstance(spec.default_port, bool)
         or not isinstance(spec.default_port, int)
@@ -478,10 +645,12 @@ def validate_spec(spec: WireSpec) -> None:
         _check_ident(ename, "enums")
         if not isinstance(mapping, dict):
             raise KsySchemaError(f"Enum {ename!r} must be a mapping")
+        if len(mapping) > MAX_ENUM_ENTRIES:
+            raise KsySchemaError(f"Enum {ename!r} exceeds the {MAX_ENUM_ENTRIES}-entry cap")
         for k, v in mapping.items():
-            if isinstance(k, bool) or not isinstance(k, int) or k < 0:
+            if isinstance(k, bool) or not isinstance(k, int) or not (0 <= k <= 0xFFFFFFFFFFFFFFFF):
                 raise KsySchemaError(
-                    f"Enum {ename!r} key must be a non-negative integer, got {k!r}"
+                    f"Enum {ename!r} key must be an unsigned 64-bit integer, got {k!r}"
                 )
             _check_ident(v, f"enum {ename!r}")
 
@@ -540,6 +709,8 @@ def validate_spec(spec: WireSpec) -> None:
             raise KsySchemaError(
                 f"Message {msg.name!r} direction must be 'c2s', 's2c', or 'both', got {msg.direction!r}"
             )
+        if len(msg.fields) > MAX_FIELDS_PER_SCOPE:
+            raise KsySchemaError(f"Message {msg.name!r} exceeds the per-scope field cap")
         seen_opcodes.add(msg.opcode)
         seen_msg_names.add(msg.name)
         seen_pascal.add(pname)

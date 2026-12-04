@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import bisect
 import math
 import struct
 import zlib
@@ -55,9 +56,19 @@ def _looks_like_f32(chunks: list[bytes], endian: Endian) -> bool:
     return saw_nonzero
 
 
+MAX_INFER_BODIES_SAMPLED = 512
+MAX_INFER_FIELDS = 64
+
+
 def _infer_body_fields(bodies: list[bytes], endian: Endian) -> list[FieldSpec]:
     if not bodies or all(len(b) == 0 for b in bodies):
         return []
+    # Field-shape heuristics check every body at every offset; sample so
+    # a capture with 100k frames of one opcode stays linear-ish. The
+    # oracle still verifies the inferred schema against every frame.
+    if len(bodies) > MAX_INFER_BODIES_SAMPLED:
+        step = len(bodies) / MAX_INFER_BODIES_SAMPLED
+        bodies = [bodies[int(i * step)] for i in range(MAX_INFER_BODIES_SAMPLED)]
 
     lengths = {len(b) for b in bodies}
     if len(lengths) == 1:
@@ -70,6 +81,11 @@ def _infer_body_fields(bodies: list[bytes], endian: Endian) -> list[FieldSpec]:
         off = 0
         idx = 0
         while off < total:
+            if len(fields) >= MAX_INFER_FIELDS:
+                # Huge fixed body: typed prefix + opaque remainder beats
+                # emitting tens of thousands of u32 fields.
+                fields.append(FieldSpec(id="payload", kind=ScalarKind.BYTES, size="eos"))
+                return fields
             rem = total - off
             # Check length-prefixed printable ASCII string consuming rest of body
             if rem >= 2 and all(
@@ -105,7 +121,7 @@ def _infer_body_fields(bodies: list[bytes], endian: Endian) -> list[FieldSpec]:
     fields = []
     off = 0
     idx = 0
-    while off < min_len:
+    while off < min_len and len(fields) < MAX_INFER_FIELDS:
         # Check if offset starts a u8 length-prefixed printable ASCII string
         if all(
             off + 1 <= len(b)
@@ -153,14 +169,11 @@ def _map_tcp_stream_timestamps(
     return out
 
 
-def _ts_for_offset(offsets: list[tuple[int, int]], byte_off: int, fallback: int) -> int:
-    ts = fallback
-    for start_off, turn_ts in offsets:
-        if start_off <= byte_off:
-            ts = turn_ts
-        else:
-            break
-    return ts
+def _ts_for_offset(starts: list[int], timestamps: list[int], byte_off: int, fallback: int) -> int:
+    # Bisect, not a linear scan: with one turn per frame the scan made
+    # timestamp mapping quadratic in frame count.
+    idx = bisect.bisect_right(starts, byte_off) - 1
+    return timestamps[idx] if idx >= 0 else fallback
 
 
 def _is_monotonic_seq(values_by_stream: list[list[int]]) -> bool:
@@ -318,12 +331,14 @@ def infer_wirespec(
                 if not stream:
                     continue
                 turn_offsets = _map_tcp_stream_timestamps(fl, direction)
-                fallback_ts = turn_offsets[0][1] if turn_offsets else 0
+                turn_starts = [o[0] for o in turn_offsets]
+                turn_ts = [o[1] for o in turn_offsets]
+                fallback_ts = turn_ts[0] if turn_ts else 0
                 pos = 0
                 while pos < len(stream):
                     raw_len = struct.unpack_from(fmt, stream, pos + len_off)[0]
                     flen = raw_len + len_bias
-                    ts_us = _ts_for_offset(turn_offsets, pos, fallback_ts)
+                    ts_us = _ts_for_offset(turn_starts, turn_ts, pos, fallback_ts)
                     flow_frames.append(
                         _TimedFrame(
                             flow_idx=fidx,

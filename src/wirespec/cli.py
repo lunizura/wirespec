@@ -2,9 +2,10 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import sys
 from pathlib import Path
-from typing import Sequence
+from typing import Any, Sequence
 
 from wirespec import __version__
 from wirespec.codegen_cpp import generate_cpp_dissector
@@ -13,15 +14,26 @@ from wirespec.codegen_py import generate_python_codec
 from wirespec.errors import KsySchemaError, WireSpecError
 from wirespec.infer import infer_wirespec
 from wirespec.ksy_parser import dump_ksy, load_ksy
-from wirespec.models import WireSpec, validate_spec
-from wirespec.oracle import verify_wirespec
+from wirespec.models import MAX_SPEC_TEXT_BYTES, WireSpec, validate_spec
+from wirespec.oracle import (
+    MAX_TRIALS,
+    _dissect_frame_unchecked,
+    _trailer_byte_size,
+    extract_timed_frames,
+    verify_wirespec,
+)
 from wirespec.pcap_reader import read_flows
 from wirespec.report_html import generate_html_report
 
 
 def _load_spec_file(path: Path) -> WireSpec:
+    # Bounded read: a spec is a schema, not a data file.
+    with path.open("rb") as fh:
+        raw = fh.read(MAX_SPEC_TEXT_BYTES + 1)
+    if len(raw) > MAX_SPEC_TEXT_BYTES:
+        raise KsySchemaError(f"Spec file {path} exceeds the {MAX_SPEC_TEXT_BYTES}-byte cap")
     try:
-        text = path.read_text(encoding="utf-8")
+        text = raw.decode("utf-8")
     except UnicodeDecodeError as exc:
         raise KsySchemaError(f"Spec file {path} is not valid UTF-8 text: {exc}") from exc
     if path.suffix.lower() == ".ksy":
@@ -134,6 +146,102 @@ def _cmd_inspect(args: argparse.Namespace) -> int:
     return 0
 
 
+def _port_arg(raw: str) -> int:
+    try:
+        port = int(raw, 10)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"invalid port: {raw!r}") from None
+    if not (1 <= port <= 65535):
+        raise argparse.ArgumentTypeError(f"port must be in 1..65535, got {port}")
+    return port
+
+
+def _trials_arg(raw: str) -> int:
+    try:
+        trials = int(raw, 10)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"invalid trials: {raw!r}") from None
+    if not (1 <= trials <= MAX_TRIALS):
+        raise argparse.ArgumentTypeError(f"trials must be in 1..{MAX_TRIALS}, got {trials}")
+    return trials
+
+
+def _limit_arg(raw: str) -> int:
+    try:
+        limit = int(raw, 10)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"invalid limit: {raw!r}") from None
+    if limit < 0:
+        raise argparse.ArgumentTypeError(f"limit must be non-negative, got {limit}")
+    return limit
+
+
+def _json_safe_value(val: Any) -> Any:
+    """Render a dissected field value as strict JSON (no NaN/Infinity)."""
+    if isinstance(val, (bytes, bytearray)):
+        return "0x" + bytes(val).hex()
+    if isinstance(val, float):
+        if math.isnan(val):
+            return "NaN"
+        if math.isinf(val):
+            return "Infinity" if val > 0 else "-Infinity"
+        return val
+    return val
+
+
+def _cmd_dissect(args: argparse.Namespace) -> int:
+    """Dissect capture frames against a spec, one JSON object per line."""
+    spec = _load_spec_file(Path(args.spec))
+    port_hint = args.port if args.port is not None else spec.default_port
+    flows = read_flows(args.capture, port_hint=port_hint)
+    if flows and all(fl.transport != spec.transport for fl in flows):
+        print(
+            f"error: capture has no {spec.transport.upper()} flows for spec {spec.id!r}",
+            file=sys.stderr,
+        )
+        return 1
+    extracted = extract_timed_frames(spec, flows, limit=args.limit)
+    msg_by_op = {m.opcode: m for m in spec.messages}
+    trailer_sz = _trailer_byte_size(spec)
+
+    lines: list[str] = []
+    errors = 0
+    for idx, timed in enumerate(extracted.frames, start=1):
+        row: dict[str, Any] = {
+            "index": idx,
+            "ts_us": timed.ts_us,
+            "direction": timed.direction,
+            "src": timed.src,
+            "dst": timed.dst,
+            "length": len(timed.raw),
+        }
+        try:
+            dissected = _dissect_frame_unchecked(spec, timed.raw, msg_by_op, trailer_sz)
+            row["opcode"] = dissected["opcode"]
+            row["message"] = dissected["message"]
+            row["fields"] = {
+                fid: _json_safe_value(fval) for fid, _off, _sz, fval in dissected["fields"]
+            }
+        except WireSpecError as exc:
+            errors += 1
+            row["opcode"] = None
+            row["message"] = None
+            row["error"] = str(exc)
+        lines.append(json.dumps(row, allow_nan=False))
+    _write_output("\n".join(lines) + ("\n" if lines else ""), args.output)
+    if extracted.truncated:
+        print(
+            "warning: frame scan truncated; more frames may exist in capture",
+            file=sys.stderr,
+        )
+    if extracted.framing_errors:
+        print(
+            f"warning: {extracted.framing_errors} stream(s) abandoned on invalid framing",
+            file=sys.stderr,
+        )
+    return 1 if (errors or extracted.framing_errors) else 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="wirespec",
@@ -144,13 +252,13 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_info = sub.add_parser("pcap-info", help="Summarize reassembled flows in a .pcap/.pcapng file")
     p_info.add_argument("capture", help="Path to .pcap or .pcapng file")
-    p_info.add_argument("--port", type=int, default=None, help="Optional server port hint")
+    p_info.add_argument("--port", type=_port_arg, default=None, help="Optional server port hint")
     p_info.set_defaults(func=_cmd_pcap_info)
 
     p_infer = sub.add_parser("infer", help="Infer protocol WireSpec and run 3-Gate Oracle")
     p_infer.add_argument("capture", help="Path to .pcap or .pcapng file")
     p_infer.add_argument("--id", default="inferred_proto", help="Protocol identifier")
-    p_infer.add_argument("--port", type=int, default=None, help="Optional server port hint")
+    p_infer.add_argument("--port", type=_port_arg, default=None, help="Optional server port hint")
     p_infer.add_argument("--format", choices=["json", "ksy"], default="json", help="Output format")
     p_infer.add_argument("-o", "--output", default=None, help="Output file path")
     p_infer.set_defaults(func=_cmd_infer)
@@ -160,7 +268,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_ver.add_argument(
         "--pcap", default=None, help="Optional .pcap/.pcapng capture to verify against"
     )
-    p_ver.add_argument("--trials", type=int, default=100, help="Number of TCP split fuzzer trials")
+    p_ver.add_argument(
+        "--trials", type=_trials_arg, default=100, help="Number of TCP split fuzzer trials"
+    )
     p_ver.add_argument("--seed", type=int, default=0x57535043, help="Deterministic fuzzer seed")
     p_ver.set_defaults(func=_cmd_verify)
 
@@ -181,9 +291,22 @@ def build_parser() -> argparse.ArgumentParser:
     p_ins.add_argument("capture", help="Path to .pcap or .pcapng file")
     p_ins.add_argument("--spec", default=None, help="Optional .json or .ksy spec (else inferred)")
     p_ins.add_argument("--id", default="inferred_proto", help="Protocol identifier if inferring")
-    p_ins.add_argument("--port", type=int, default=None, help="Optional server port hint")
+    p_ins.add_argument("--port", type=_port_arg, default=None, help="Optional server port hint")
     p_ins.add_argument("-o", "--output", default=None, help="Output HTML file path")
     p_ins.set_defaults(func=_cmd_inspect)
+
+    p_dis = sub.add_parser("dissect", help="Dissect capture frames against a spec as JSON Lines")
+    p_dis.add_argument("capture", help="Path to .pcap or .pcapng file")
+    p_dis.add_argument("--spec", required=True, help="Path to WireSpec .json or Kaitai .ksy file")
+    p_dis.add_argument("--port", type=_port_arg, default=None, help="Optional server port hint")
+    p_dis.add_argument(
+        "--limit",
+        type=_limit_arg,
+        default=None,
+        help="Only dissect the first N frames (chronological)",
+    )
+    p_dis.add_argument("-o", "--output", default=None, help="Output JSONL file path")
+    p_dis.set_defaults(func=_cmd_dissect)
 
     return parser
 
@@ -193,6 +316,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parser.parse_args(list(argv) if argv is not None else None)
     try:
         return int(args.func(args))
+    except BrokenPipeError:
+        return 1
     except (WireSpecError, OSError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1

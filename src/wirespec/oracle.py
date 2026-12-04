@@ -1,14 +1,15 @@
 from __future__ import annotations
 
+import bisect
 import math
 import random
 import re
 import struct
 import zlib
 from dataclasses import dataclass, field
-from typing import Any, Sequence
+from typing import Any, Literal, Sequence
 
-from wirespec.codegen_lua import generate_wireshark_lua
+from wirespec.codegen_lua import generate_wireshark_lua, lua_field_var_names
 from wirespec.errors import WireSpecError
 from wirespec.models import (
     INTEGER_KINDS,
@@ -22,6 +23,17 @@ from wirespec.models import (
     validate_spec,
 )
 from wirespec.pcap_reader import FlowSession
+
+# Resource caps for stream reassembly and the verification oracle.
+MAX_FRAME_BYTES = 64 * 1024 * 1024
+MAX_TRIALS = 10_000
+# Gate 3 fuzzes fragmentation/coalescing, which needs representative
+# frames, not the whole capture: sampling keeps verify/infer linear in
+# capture size instead of trials x capture-size.
+MAX_GATE3_FRAMES = 64
+MAX_GATE3_BYTES = 1024 * 1024
+MAX_FAILURES_KEPT = 100
+MAX_LUA_CODE_BYTES = 16 * 1024 * 1024
 
 _STRUCT_CODE: dict[ScalarKind, str] = {
     ScalarKind.U8: "B",
@@ -50,7 +62,9 @@ class OracleResult:
     failures: list[str] = field(default_factory=list)
 
 
-def _unpack_scalar(kind: ScalarKind, endian: Endian, buf: bytes, off: int) -> tuple[Any, int]:
+def _unpack_scalar(
+    kind: ScalarKind, endian: Endian, buf: bytes | bytearray, off: int
+) -> tuple[Any, int]:
     sz = SCALAR_BYTE_SIZE[kind]
     if off + sz > len(buf):
         raise WireSpecError(f"Truncated {kind.value} at offset {off} (len={len(buf)})")
@@ -175,7 +189,25 @@ def _length_field_info(spec: WireSpec) -> tuple[FieldSpec, int, int, Endian]:
 
 def dissect_frame_py(spec: WireSpec, frame: bytes) -> dict[str, Any]:
     validate_spec(spec)
+    return _dissect_frame_unchecked(
+        spec, frame, {m.opcode: m for m in spec.messages}, _trailer_byte_size(spec)
+    )
+
+
+def dissect_frames_py(spec: WireSpec, frames: Sequence[bytes]) -> list[dict[str, Any]]:
+    """Dissect many frames validating the spec once, not per frame."""
+    validate_spec(spec)
+    msg_by_op = {m.opcode: m for m in spec.messages}
     trailer_sz = _trailer_byte_size(spec)
+    return [_dissect_frame_unchecked(spec, fr, msg_by_op, trailer_sz) for fr in frames]
+
+
+def _dissect_frame_unchecked(
+    spec: WireSpec,
+    frame: bytes,
+    msg_by_op: dict[int, MessageSpec],
+    trailer_sz: int,
+) -> dict[str, Any]:
     if len(frame) < trailer_sz:
         raise WireSpecError(f"Frame length {len(frame)} shorter than trailer {trailer_sz}")
 
@@ -199,7 +231,6 @@ def dissect_frame_py(spec: WireSpec, frame: bytes) -> dict[str, Any]:
     if expected_len is not None and expected_len != len(frame):
         raise WireSpecError(f"Frame length {len(frame)} does not match expected {expected_len}")
 
-    msg_by_op = {m.opcode: m for m in spec.messages}
     matched_msg: MessageSpec | None = None
     if opcode_val is not None and opcode_val in msg_by_op:
         matched_msg = msg_by_op[opcode_val]
@@ -237,37 +268,66 @@ def dissect_frame_py(spec: WireSpec, frame: bytes) -> dict[str, Any]:
     }
 
 
-def reassemble_and_dissect_stream(spec: WireSpec, chunks: Sequence[bytes]) -> list[dict[str, Any]]:
+def reassemble_and_dissect_stream(
+    spec: WireSpec,
+    chunks: Sequence[bytes],
+    *,
+    max_frame_bytes: int = MAX_FRAME_BYTES,
+) -> list[dict[str, Any]]:
     validate_spec(spec)
+    msg_by_op = {m.opcode: m for m in spec.messages}
+    trailer_sz = _trailer_byte_size(spec)
     if spec.transport == "udp" or spec.framing == "datagram":
-        return [dissect_frame_py(spec, chunk) for chunk in chunks if chunk]
+        return [
+            _dissect_frame_unchecked(spec, chunk, msg_by_op, trailer_sz)
+            for chunk in chunks
+            if chunk
+        ]
 
     len_field, len_off, len_sz, len_eff = _length_field_info(spec)
     min_need = len_off + len_sz
     min_frame_len = max(
         min_need,
-        sum(hf.fixed_byte_size() or 0 for hf in spec.header_fields) + _trailer_byte_size(spec),
+        sum(hf.fixed_byte_size() or 0 for hf in spec.header_fields) + trailer_sz,
     )
+    # Offset-based buffer: the previous implementation copied the whole
+    # buffer per frame (bytes(buf) to read the length, then del buf[:n]
+    # memmoving the remainder), making reassembly quadratic in stream
+    # size. Here frames are consumed by advancing `start`, with an
+    # occasional compaction, so total work is linear.
     buf = bytearray()
+    start = 0
     out: list[dict[str, Any]] = []
 
     for chunk in chunks:
         if not chunk:
             continue
         buf.extend(chunk)
-        while len(buf) >= min_need:
-            raw_len, _ = _unpack_scalar(len_field.kind, len_eff, bytes(buf), len_off)
+        while len(buf) - start >= min_need:
+            raw_len, _ = _unpack_scalar(len_field.kind, len_eff, buf, start + len_off)
             pdu_len = int(raw_len) + len_field.length_bias
             if pdu_len < min_frame_len:
                 raise WireSpecError(f"Invalid PDU length {pdu_len} < minimum frame {min_frame_len}")
-            if len(buf) < pdu_len:
+            if pdu_len > max_frame_bytes:
+                # A length field claiming gigabytes must fail here, not
+                # after buffering gigabytes waiting for the rest.
+                raise WireSpecError(
+                    f"PDU length {pdu_len} exceeds the {max_frame_bytes}-byte frame cap"
+                )
+            if len(buf) - start < pdu_len:
                 break
-            frame = bytes(buf[:pdu_len])
-            del buf[:pdu_len]
-            out.append(dissect_frame_py(spec, frame))
+            frame = bytes(buf[start : start + pdu_len])
+            start += pdu_len
+            out.append(_dissect_frame_unchecked(spec, frame, msg_by_op, trailer_sz))
+        if start == len(buf):
+            buf.clear()
+            start = 0
+        elif start >= 65536 and start * 2 >= len(buf):
+            del buf[:start]
+            start = 0
 
-    if buf:
-        raise WireSpecError(f"Stream ended with {len(buf)} unframed trailing bytes")
+    if len(buf) - start > 0:
+        raise WireSpecError(f"Stream ended with {len(buf) - start} unframed trailing bytes")
     return out
 
 
@@ -314,7 +374,8 @@ def _synthesize_valid_frame(spec: WireSpec, msg: MessageSpec | None, seq_num: in
                     sz = int(env[mf.size])
                 else:
                     sz = 4
-                body_buf.extend(bytes((i + seq_num) & 0xFF for i in range(sz)))
+                pattern = bytes((i + seq_num) & 0xFF for i in range(256))
+                body_buf.extend((pattern * (sz // 256 + 1))[:sz])
             elif mf.kind in (ScalarKind.F32, ScalarKind.F64):
                 val = float(seq_num) + 1.5
                 env[mf.id] = val
@@ -429,10 +490,25 @@ def _verify_lua_gate2(spec: WireSpec, lua_code: str) -> tuple[float, list[str]]:
     checks_total = 0
     checks_passed = 0
 
-    pid = spec.id
-    fields_block_m = re.search(rf"p_{re.escape(pid)}\.fields\s*=\s*\{{(.*?)\}}", lua_code, re.S)
-    fields_block = fields_block_m.group(1) if fields_block_m else ""
+    if len(lua_code) > MAX_LUA_CODE_BYTES:
+        return 0.0, [f"Lua code is {len(lua_code)} chars, over the {MAX_LUA_CODE_BYTES} cap"]
 
+    pid = spec.id
+    # Single-pass extraction: the previous implementation ran two regex
+    # searches over the whole Lua source per field (quadratic in spec
+    # size, and a lazy-dot fields-block regex over megabytes of input).
+    fields_marker = f"p_{pid}.fields = {{"
+    marker_at = lua_code.find(fields_marker)
+    fields_block = ""
+    if marker_at != -1:
+        block_start = marker_at + len(fields_marker)
+        block_end = lua_code.find("}", block_start)
+        if block_end != -1:
+            fields_block = lua_code[block_start:block_end]
+    registered = set(re.findall(r"[A-Za-z_][A-Za-z0-9_]*", fields_block))
+    declared = set(re.findall(r"\blocal\s+([A-Za-z_][A-Za-z0-9_]*)\s*=\s*ProtoField\.", lua_code))
+
+    var_names = lua_field_var_names(spec)
     all_scoped_fields: list[tuple[str, FieldSpec]] = (
         [("header", hf) for hf in spec.header_fields]
         + [(msg.name, mf) for msg in spec.messages for mf in msg.fields]
@@ -440,11 +516,9 @@ def _verify_lua_gate2(spec: WireSpec, lua_code: str) -> tuple[float, list[str]]:
     )
 
     for scope, f in all_scoped_fields:
-        vname = f"f_{scope}_{f.id}"
+        vname = var_names[(scope, f.id)]
         checks_total += 1
-        has_decl = re.search(rf"\blocal\s+{re.escape(vname)}\s*=\s*ProtoField\.", lua_code)
-        has_reg = re.search(rf"\b{re.escape(vname)}\b", fields_block)
-        if has_decl is not None and has_reg is not None:
+        if vname in declared and vname in registered:
             checks_passed += 1
         else:
             failures.append(f"Lua missing ProtoField declaration/registration for {vname}")
@@ -492,30 +566,136 @@ def _verify_lua_gate2(spec: WireSpec, lua_code: str) -> tuple[float, list[str]]:
     return rate, failures
 
 
-def _extract_flow_frames(spec: WireSpec, flows: Sequence[FlowSession]) -> list[bytes]:
-    frames: list[bytes] = []
-    if spec.transport == "udp" or spec.framing == "datagram":
-        for flow in flows:
-            for turn in flow.turns:
-                if turn.data:
-                    frames.append(turn.data)
-        return frames
+@dataclass(frozen=True)
+class TimedFrame:
+    """One protocol frame extracted from a flow, with capture metadata."""
 
-    len_field, len_off, len_sz, len_eff = _length_field_info(spec)
-    min_need = len_off + len_sz
-    for flow in flows:
-        for stream in (flow.c2s_stream, flow.s2c_stream):
-            pos = 0
-            while pos < len(stream):
-                if pos + min_need > len(stream):
-                    raise WireSpecError("Truncated length header in flow stream")
-                raw_len, _ = _unpack_scalar(len_field.kind, len_eff, stream, pos + len_off)
-                pdu_len = int(raw_len) + len_field.length_bias
-                if pdu_len < min_need or pos + pdu_len > len(stream):
-                    raise WireSpecError("Invalid PDU bounds in flow stream")
-                frames.append(stream[pos : pos + pdu_len])
-                pos += pdu_len
-    return frames
+    ts_us: int
+    direction: Literal["c2s", "s2c"]
+    src: str
+    dst: str
+    raw: bytes
+
+
+@dataclass(frozen=True)
+class ExtractedFrames:
+    frames: list[TimedFrame]
+    total: int  # frames found (== len(frames) unless limit/scan cap hit)
+    truncated: bool  # scan stopped at scan_cap; more frames may exist
+    framing_errors: int  # streams/datagrams abandoned on bad framing
+
+
+MAX_EXTRACT_SCAN_FRAMES = 4_000_000
+
+
+def extract_timed_frames(
+    spec: WireSpec,
+    flows: Sequence[FlowSession],
+    *,
+    limit: int | None = None,
+    scan_cap: int = MAX_EXTRACT_SCAN_FRAMES,
+) -> ExtractedFrames:
+    """Extract protocol frames from flows in chronological order.
+
+    TCP length-prefix streams are split on the spec's length field; a
+    stream with invalid framing is abandoned at the bad frame (counted
+    in ``framing_errors``) rather than aborting the whole extraction.
+    Only frame metadata is collected while scanning, and raw bytes are
+    materialized for at most ``limit`` frames, so asking for the first
+    1000 frames of a huge capture does not copy the whole capture.
+    """
+    validate_spec(spec)
+    if limit is not None and (isinstance(limit, bool) or not isinstance(limit, int) or limit < 0):
+        raise WireSpecError(f"limit must be a non-negative integer or None, got {limit!r}")
+    matching = [fl for fl in flows if fl.transport == spec.transport]
+    # (ts_us, encounter order, direction, src, dst, backing bytes, off, len)
+    meta: list[tuple[int, int, Literal["c2s", "s2c"], str, str, bytes, int, int]] = []
+    framing_errors = 0
+    truncated = False
+    order = 0
+
+    def _push(entry: tuple[int, int, Literal["c2s", "s2c"], str, str, bytes, int, int]) -> bool:
+        nonlocal truncated
+        if len(meta) >= scan_cap:
+            truncated = True
+            return False
+        meta.append(entry)
+        return True
+
+    if spec.transport == "udp" or spec.framing == "datagram":
+        for flow in matching:
+            c_ep = f"{flow.client_endpoint[0]}:{flow.client_endpoint[1]}"
+            s_ep = f"{flow.server_endpoint[0]}:{flow.server_endpoint[1]}"
+            for turn in flow.turns:
+                if not turn.data:
+                    continue
+                src, dst = (c_ep, s_ep) if turn.direction == "c2s" else (s_ep, c_ep)
+                order += 1
+                if not _push(
+                    (turn.ts_us, order, turn.direction, src, dst, turn.data, 0, len(turn.data))
+                ):
+                    break
+            if truncated:
+                break
+    else:
+        len_field, len_off, len_sz, len_eff = _length_field_info(spec)
+        min_need = len_off + len_sz
+        for flow in matching:
+            c_ep = f"{flow.client_endpoint[0]}:{flow.client_endpoint[1]}"
+            s_ep = f"{flow.server_endpoint[0]}:{flow.server_endpoint[1]}"
+            for direction, stream in (("c2s", flow.c2s_stream), ("s2c", flow.s2c_stream)):
+                if not stream:
+                    continue
+                src, dst = (c_ep, s_ep) if direction == "c2s" else (s_ep, c_ep)
+                turn_starts: list[int] = []
+                turn_ts: list[int] = []
+                cur = 0
+                for turn in flow.turns:
+                    if turn.direction == direction and turn.data:
+                        turn_starts.append(cur)
+                        turn_ts.append(turn.ts_us)
+                        cur += len(turn.data)
+                pos = 0
+                while pos < len(stream):
+                    if pos + min_need > len(stream):
+                        framing_errors += 1
+                        break
+                    raw_len, _ = _unpack_scalar(len_field.kind, len_eff, stream, pos + len_off)
+                    pdu_len = int(raw_len) + len_field.length_bias
+                    if (
+                        pdu_len < min_need
+                        or pdu_len > MAX_FRAME_BYTES
+                        or pos + pdu_len > len(stream)
+                    ):
+                        framing_errors += 1
+                        break
+                    idx = bisect.bisect_right(turn_starts, pos) - 1
+                    ts_us = turn_ts[idx] if idx >= 0 else 0
+                    order += 1
+                    if not _push((ts_us, order, direction, src, dst, stream, pos, pdu_len)):
+                        break
+                    pos += pdu_len
+                if truncated:
+                    break
+            if truncated:
+                break
+
+    meta.sort(key=lambda e: (e[0], e[1]))
+    total = len(meta)
+    chosen = meta if limit is None else meta[:limit]
+    frames = [
+        TimedFrame(
+            ts_us=ts,
+            direction=direction,
+            src=src,
+            dst=dst,
+            raw=backing[off : off + length],
+        )
+        for ts, _ord, direction, src, dst, backing, off, length in chosen
+    ]
+    return ExtractedFrames(
+        frames=frames, total=total, truncated=truncated, framing_errors=framing_errors
+    )
 
 
 def verify_wirespec(
@@ -527,19 +707,30 @@ def verify_wirespec(
     seed: int = 0x57535043,
 ) -> OracleResult:
     validate_spec(spec)
+    if isinstance(trials, bool) or not isinstance(trials, int) or not (1 <= trials <= MAX_TRIALS):
+        # trials=0 previously passed Gate 3 vacuously with a perfect score.
+        raise WireSpecError(f"trials must be an integer in 1..{MAX_TRIALS}, got {trials!r}")
     failures: list[str] = []
+    suppressed_failures = 0
+
+    def note(msg: str) -> None:
+        nonlocal suppressed_failures
+        if len(failures) < MAX_FAILURES_KEPT:
+            failures.append(msg)
+        else:
+            suppressed_failures += 1
+
     frames_checked = 0
 
     # Gate 1: Schema Completeness & 100% Stream Coverage
     gate1_passed = True
     coverage_rate = 1.0
-    extracted_frames: list[bytes] = []
 
     matching_flows = [fl for fl in flows if fl.transport == spec.transport]
     if flows and not matching_flows:
         gate1_passed = False
         coverage_rate = 0.0
-        failures.append(f"Gate 1: no {spec.transport.upper()} flows found in capture")
+        note(f"Gate 1: no {spec.transport.upper()} flows found in capture")
 
     if spec.messages and all(
         len(m.fields) == 1 and m.fields[0].kind == ScalarKind.BYTES and m.fields[0].size == "eos"
@@ -548,7 +739,7 @@ def verify_wirespec(
         if matching_flows:
             gate1_passed = False
             coverage_rate = 0.5
-            failures.append("Gate 1 rejected untyped bytes(eos) passthrough schema")
+            note("Gate 1 rejected untyped bytes(eos) passthrough schema")
 
     if matching_flows:
         total_bytes = 0
@@ -561,10 +752,9 @@ def verify_wirespec(
                     dissected = reassemble_and_dissect_stream(spec, chunks)
                     covered_bytes += sum(d["length"] for d in dissected)
                     frames_checked += len(dissected)
-                    extracted_frames.extend(chunks)
                 except WireSpecError as exc:
                     gate1_passed = False
-                    failures.append(f"Gate 1 UDP dissection error: {exc}")
+                    note(f"Gate 1 UDP dissection error: {exc}")
             else:
                 for stream in (flow.c2s_stream, flow.s2c_stream):
                     if not stream:
@@ -576,32 +766,42 @@ def verify_wirespec(
                         frames_checked += len(dissected)
                     except WireSpecError as exc:
                         gate1_passed = False
-                        failures.append(f"Gate 1 TCP stream error: {exc}")
+                        note(f"Gate 1 TCP stream error: {exc}")
         if total_bytes > 0:
             flow_cov = covered_bytes / total_bytes
             coverage_rate = min(coverage_rate, flow_cov)
             if flow_cov < 1.0:
                 gate1_passed = False
-        if not extracted_frames and spec.transport == "tcp" and gate1_passed:
-            try:
-                extracted_frames = _extract_flow_frames(spec, matching_flows)
-            except WireSpecError as exc:
-                gate1_passed = False
-                failures.append(f"Gate 1 frame extraction failed: {exc}")
 
     # Gate 2: Wireshark Lua Structural & Endianness Proof
     if lua_code is None:
         lua_code = generate_wireshark_lua(spec)
     lua_integrity_rate, lua_failures = _verify_lua_gate2(spec, lua_code)
-    failures.extend(lua_failures)
+    for lua_failure in lua_failures:
+        note(lua_failure)
     gate2_passed = lua_integrity_rate == 1.0
 
-    # Gate 3: 100-Trial Adversarial TCP Fragmentation & Coalescing Fuzzer
-    fuzzer_frames = list(extracted_frames)
-    seen_opcodes = set()
+    # Gate 3: Adversarial TCP Fragmentation & Coalescing Fuzzer.
+    # Fuzz a bounded sample of real frames (plus synthesized frames for
+    # opcodes the sample missed): fragmentation behaviour does not need
+    # every frame in the capture, and using them all made verify/infer
+    # cost trials x capture-size.
+    fuzzer_frames: list[bytes] = []
+    if matching_flows:
+        extracted = extract_timed_frames(spec, matching_flows, limit=MAX_GATE3_FRAMES)
+        sampled_bytes = 0
+        for timed in extracted.frames:
+            if fuzzer_frames and sampled_bytes + len(timed.raw) > MAX_GATE3_BYTES:
+                break
+            fuzzer_frames.append(timed.raw)
+            sampled_bytes += len(timed.raw)
+
+    msg_by_op = {m.opcode: m for m in spec.messages}
+    trailer_sz = _trailer_byte_size(spec)
+    seen_opcodes: set[int] = set()
     for fr in fuzzer_frames:
         try:
-            d = dissect_frame_py(spec, fr)
+            d = _dissect_frame_unchecked(spec, fr, msg_by_op, trailer_sz)
             if d["opcode"] is not None:
                 seen_opcodes.add(d["opcode"])
         except WireSpecError:
@@ -609,24 +809,34 @@ def verify_wirespec(
 
     synth_failed = False
     seq_counter = 100
+    fuzzer_bytes = sum(len(fr) for fr in fuzzer_frames)
     try:
         for msg in spec.messages:
-            if msg.opcode not in seen_opcodes:
-                fuzzer_frames.append(_synthesize_valid_frame(spec, msg, seq_counter))
-                seq_counter += 1
-        while len(fuzzer_frames) < 6 and spec.messages:
-            msg = spec.messages[len(fuzzer_frames) % len(spec.messages)]
-            fuzzer_frames.append(_synthesize_valid_frame(spec, msg, seq_counter))
+            if msg.opcode in seen_opcodes:
+                continue
+            if fuzzer_frames and fuzzer_bytes > MAX_GATE3_BYTES:
+                break
+            frame = _synthesize_valid_frame(spec, msg, seq_counter)
             seq_counter += 1
+            fuzzer_frames.append(frame)
+            fuzzer_bytes += len(frame)
+        while len(fuzzer_frames) < 6 and spec.messages and fuzzer_bytes <= MAX_GATE3_BYTES:
+            msg = spec.messages[len(fuzzer_frames) % len(spec.messages)]
+            frame = _synthesize_valid_frame(spec, msg, seq_counter)
+            seq_counter += 1
+            fuzzer_frames.append(frame)
+            fuzzer_bytes += len(frame)
         if not fuzzer_frames and not spec.messages:
             while len(fuzzer_frames) < 6:
                 fuzzer_frames.append(_synthesize_valid_frame(spec, None, seq_counter))
                 seq_counter += 1
-        baseline = [dissect_frame_py(spec, fr) for fr in fuzzer_frames]
+        baseline = [
+            _dissect_frame_unchecked(spec, fr, msg_by_op, trailer_sz) for fr in fuzzer_frames
+        ]
     except WireSpecError as exc:
         synth_failed = True
         baseline = []
-        failures.append(f"Gate 3 synthesis/baseline failed: {exc}")
+        note(f"Gate 3 synthesis/baseline failed: {exc}")
 
     if not matching_flows:
         frames_checked = len(baseline)
@@ -636,23 +846,27 @@ def verify_wirespec(
 
     if synth_failed or not fuzzer_frames:
         if not synth_failed:
-            failures.append("Gate 3: no frames available to verify")
+            note("Gate 3: no frames available to verify")
         reassembly_pass_rate = 0.0
     elif spec.transport == "tcp" and spec.framing == "length_prefix":
         stream = b"".join(fuzzer_frames)
+        # Scale chunk sizes for large sampled streams so each trial is a
+        # bounded number of chunks; small streams keep the original
+        # 1-byte drip / jitter / coalescing patterns exactly.
+        scale = max(1, len(stream) // 8192)
         for trial in range(trials):
             chunks: list[bytes] = []
             pos = 0
             if trial < 25:
-                # Trials 0..24: 1-byte and 2-byte drip feed
+                # Trials 0..24: 1-byte and 2-byte drip feed (scaled)
                 while pos < len(stream):
-                    step = rng.choice((1, 2))
+                    step = rng.choice((1, 2)) * scale
                     chunks.append(stream[pos : pos + step])
                     pos += step
             elif trial < 60:
-                # Trials 25..59: random jittered MTU slices 1..19 bytes
+                # Trials 25..59: random jittered MTU slices 1..19 bytes (scaled)
                 while pos < len(stream):
-                    step = rng.randint(1, 19)
+                    step = rng.randint(1, 19) * scale
                     chunks.append(stream[pos : pos + step])
                     pos += step
             else:
@@ -661,7 +875,7 @@ def verify_wirespec(
                     if rng.random() < 0.65:
                         step = rng.randint(max(12, len(stream) // 3), max(12, len(stream)))
                     else:
-                        step = rng.randint(1, 7)
+                        step = rng.randint(1, 7) * scale
                     chunks.append(stream[pos : pos + step])
                     pos += step
             try:
@@ -669,31 +883,31 @@ def verify_wirespec(
                 if _results_equal(recovered, baseline):
                     passed_trials += 1
                 else:
-                    failures.append(f"Trial {trial}: dissected output mismatch")
+                    note(f"Trial {trial}: dissected output mismatch")
             except WireSpecError as exc:
-                failures.append(f"Trial {trial}: {exc}")
-        reassembly_pass_rate = passed_trials / trials if trials > 0 else 1.0
+                note(f"Trial {trial}: {exc}")
+        reassembly_pass_rate = passed_trials / trials
     else:
         # UDP datagram trials: interleaved empty chunks & datagram slicing
         for trial in range(trials):
-            trial_frames = list(fuzzer_frames)
+            order_idx = list(range(len(fuzzer_frames)))
             if trial >= 25:
-                rng.shuffle(trial_frames)
-            expected = [dissect_frame_py(spec, fr) for fr in trial_frames]
-            chunks = []
-            for fr in trial_frames:
+                rng.shuffle(order_idx)
+            expected = [baseline[i] for i in order_idx]
+            chunks: list[bytes] = []
+            for i in order_idx:
                 if trial < 25 or rng.random() < 0.5:
                     chunks.append(b"")
-                chunks.append(fr)
+                chunks.append(fuzzer_frames[i])
             try:
                 recovered = reassemble_and_dissect_stream(spec, chunks)
                 if _results_equal(recovered, expected):
                     passed_trials += 1
                 else:
-                    failures.append(f"Trial {trial}: UDP datagram mismatch")
+                    note(f"Trial {trial}: UDP datagram mismatch")
             except WireSpecError as exc:
-                failures.append(f"Trial {trial}: {exc}")
-        reassembly_pass_rate = passed_trials / trials if trials > 0 else 1.0
+                note(f"Trial {trial}: {exc}")
+        reassembly_pass_rate = passed_trials / trials
 
     score = round(
         min(
@@ -706,6 +920,8 @@ def verify_wirespec(
         not synth_failed and bool(fuzzer_frames) and reassembly_pass_rate == 1.0 and score >= 85.0
     )
     passed = gate1_passed and gate2_passed and gate3_passed
+    if suppressed_failures:
+        failures.append(f"... and {suppressed_failures} more failures suppressed")
 
     return OracleResult(
         score=score,

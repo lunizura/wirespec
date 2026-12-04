@@ -38,13 +38,41 @@ def _lua_comment_sanitize(text: str) -> str:
     )
 
 
+def lua_field_var_names(spec: WireSpec) -> dict[tuple[str, str], str]:
+    """Map (scope, field_id) -> unique Lua local name for its ProtoField.
+
+    The naive f_{scope}_{id} collides across scopes: message ``a_b``
+    field ``c`` and message ``a`` field ``b_c`` both become ``f_a_b_c``,
+    silently shadowing one ProtoField with the other. Collisions get a
+    numeric suffix; the common case keeps the readable name.
+    """
+    scopes: list[tuple[str, list[FieldSpec]]] = (
+        [("header", spec.header_fields)]
+        + [(msg.name, msg.fields) for msg in spec.messages]
+        + [("trailer", spec.trailer_fields)]
+    )
+    names: dict[tuple[str, str], str] = {}
+    used: set[str] = set()
+    for scope, fields in scopes:
+        for f in fields:
+            base = f"f_{scope}_{f.id}"
+            var_name = base
+            suffix = 2
+            while var_name in used:
+                var_name = f"{base}_{suffix}"
+                suffix += 1
+            used.add(var_name)
+            names[(scope, f.id)] = var_name
+    return names
+
+
 def _protofield_decl(
     proto_id: str,
     scope: str,
     f: FieldSpec,
     enum_var: str | None,
+    var_name: str,
 ) -> tuple[str, str]:
-    var_name = f"f_{scope}_{f.id}"
     abbr = f"{proto_id}.{scope}.{f.id}"
     label = f.id
 
@@ -96,8 +124,10 @@ def _emit_field_parse(
     spec_endian: Endian,
     bound_expr: str,
     capture_var: str | None = None,
+    var_name: str = "",
 ) -> None:
-    var_name = f"f_{scope}_{f.id}"
+    if not var_name:
+        var_name = f"f_{scope}_{f.id}"
     eff_endian = f.endian or spec_endian
 
     if f.kind in SCALAR_BYTE_SIZE:
@@ -171,23 +201,24 @@ def generate_wireshark_lua(spec: WireSpec) -> str:
         lines.append("}")
         lines.append("")
 
+    var_names = lua_field_var_names(spec)
     field_vars: list[str] = []
     for hf in spec.header_fields:
         evar = f"enum_{hf.enum_name}" if hf.enum_name and hf.enum_name in spec.enums else None
-        vname, decl = _protofield_decl(pid, "header", hf, evar)
+        vname, decl = _protofield_decl(pid, "header", hf, evar, var_names[("header", hf.id)])
         field_vars.append(vname)
         lines.append(decl)
 
     for msg in spec.messages:
         for mf in msg.fields:
             evar = f"enum_{mf.enum_name}" if mf.enum_name and mf.enum_name in spec.enums else None
-            vname, decl = _protofield_decl(pid, msg.name, mf, evar)
+            vname, decl = _protofield_decl(pid, msg.name, mf, evar, var_names[(msg.name, mf.id)])
             field_vars.append(vname)
             lines.append(decl)
 
     for tf in spec.trailer_fields:
         evar = f"enum_{tf.enum_name}" if tf.enum_name and tf.enum_name in spec.enums else None
-        vname, decl = _protofield_decl(pid, "trailer", tf, evar)
+        vname, decl = _protofield_decl(pid, "trailer", tf, evar, var_names[("trailer", tf.id)])
         field_vars.append(vname)
         lines.append(decl)
 
@@ -233,7 +264,16 @@ def generate_wireshark_lua(spec: WireSpec) -> str:
             cap = "opcode_val"
         elif hf.id in referenced_sizes:
             cap = f"val_{hf.id}"
-        _emit_field_parse(lines, "    ", "header", hf, spec.endian, "payload_end", cap)
+        _emit_field_parse(
+            lines,
+            "    ",
+            "header",
+            hf,
+            spec.endian,
+            "payload_end",
+            cap,
+            var_names[("header", hf.id)],
+        )
         if hf.role == "opcode" and hf.id in referenced_sizes:
             lines.append(f"    local val_{hf.id} = opcode_val")
 
@@ -255,7 +295,16 @@ def generate_wireshark_lua(spec: WireSpec) -> str:
             }
             for mf in msg.fields:
                 cap = f"val_{mf.id}" if mf.id in msg_refs else None
-                _emit_field_parse(lines, "        ", msg.name, mf, spec.endian, "payload_end", cap)
+                _emit_field_parse(
+                    lines,
+                    "        ",
+                    msg.name,
+                    mf,
+                    spec.endian,
+                    "payload_end",
+                    cap,
+                    var_names[(msg.name, mf.id)],
+                )
         lines.append("    end")
 
     if spec.trailer_fields:
@@ -265,7 +314,16 @@ def generate_wireshark_lua(spec: WireSpec) -> str:
         }
         for tf in spec.trailer_fields:
             cap = f"val_{tf.id}" if tf.id in trl_refs else None
-            _emit_field_parse(lines, "    ", "trailer", tf, spec.endian, "buf_len", cap)
+            _emit_field_parse(
+                lines,
+                "    ",
+                "trailer",
+                tf,
+                spec.endian,
+                "buf_len",
+                cap,
+                var_names[("trailer", tf.id)],
+            )
 
     lines.append("    return off")
     lines.append("end")

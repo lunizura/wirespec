@@ -5,6 +5,8 @@ from typing import Any
 
 from wirespec.errors import KsySchemaError
 from wirespec.models import (
+    MAX_CONTENTS_BYTES,
+    MAX_SPEC_TEXT_BYTES,
     Endian,
     FieldSpec,
     MessageSpec,
@@ -15,8 +17,14 @@ from wirespec.models import (
     validate_spec,
 )
 
-_INT_RE = re.compile(r"^-?(?:0[xX][0-9a-fA-F]+|0[oO][0-7]+|0[bB][01]+|[0-9]+)$")
-_EXPLICIT_ENDIAN_RE = re.compile(r"^(u1|u2|u4|u8|s1|s2|s4|f4|f8)(le|be)?$")
+# Nesting caps: a .ksy schema nests a handful of levels (meta/seq/types);
+# flow collections like [[[[...]]]] or thousand-deep indentation are a
+# stack-exhaustion attempt against the recursive-descent parser.
+MAX_YAML_DEPTH = 64
+MAX_YAML_LINES = 500_000
+
+_INT_RE = re.compile(r"-?(?:0[xX][0-9a-fA-F]+|0[oO][0-7]+|0[bB][01]+|[0-9]+)")
+_EXPLICIT_ENDIAN_RE = re.compile(r"(u1|u2|u4|u8|s1|s2|s4|f4|f8)(le|be)?")
 
 _AUTO_LENGTH_NAMES = frozenset({"len", "length", "payload_len", "body_len", "frame_len", "pkt_len"})
 _AUTO_OPCODE_NAMES = frozenset({"opcode", "op", "msg_type", "cmd"})
@@ -28,6 +36,14 @@ _AUTO_ROLE_NAMES = _AUTO_LENGTH_NAMES | _AUTO_OPCODE_NAMES | _AUTO_SEQ_NAMES | _
 def _parse_int(s: str, line_no: int = 0) -> int:
     sign = -1 if s.startswith("-") else 1
     body = s[1:] if s.startswith("-") else s
+    # Reject absurd magnitudes before conversion: no legitimate .ksy
+    # integer (port, opcode, size, bias) needs more than 64 bits, and
+    # thousand-digit literals are a conversion-cost / error-message
+    # amplification vector. The literal is truncated in the message.
+    digits = body[2:] if body[:2].lower() in ("0x", "0o", "0b") else body
+    if len(digits.lstrip("0")) > 20:
+        loc = f"Line {line_no}: " if line_no else ""
+        raise KsySchemaError(f"{loc}Integer literal {s[:32]!r}... exceeds 64-bit range")
     try:
         if body.startswith(("0x", "0X")):
             return sign * int(body[2:], 16)
@@ -38,7 +54,7 @@ def _parse_int(s: str, line_no: int = 0) -> int:
         return int(s, 10)
     except ValueError as exc:
         loc = f"Line {line_no}: " if line_no else ""
-        raise KsySchemaError(f"{loc}Invalid integer literal {s!r}") from exc
+        raise KsySchemaError(f"{loc}Invalid integer literal {s[:64]!r}") from exc
 
 
 def _require_int(val: Any, context: str) -> int:
@@ -46,19 +62,31 @@ def _require_int(val: Any, context: str) -> int:
         raise KsySchemaError(f"Expected integer for {context}, got boolean {val!r}")
     if isinstance(val, int):
         return val
-    if isinstance(val, str) and _INT_RE.match(val.strip()):
+    if isinstance(val, str) and _INT_RE.fullmatch(val.strip()):
         return _parse_int(val.strip())
     raise KsySchemaError(f"Expected integer for {context}, got {val!r}")
 
 
 def _yaml_escape_double_quoted(text: str) -> str:
-    return (
-        text.replace("\\", "\\\\")
-        .replace('"', '\\"')
-        .replace("\n", "\\n")
-        .replace("\r", "\\r")
-        .replace("\t", "\\t")
-    )
+    # Escape control characters (incl. ESC) as \xNN so a hostile title
+    # cannot smuggle terminal escape sequences into a dumped .ksy file.
+    out: list[str] = []
+    for ch in text:
+        if ch == "\\":
+            out.append("\\\\")
+        elif ch == '"':
+            out.append('\\"')
+        elif ch == "\n":
+            out.append("\\n")
+        elif ch == "\r":
+            out.append("\\r")
+        elif ch == "\t":
+            out.append("\\t")
+        elif ord(ch) < 0x20 or ord(ch) == 0x7F:
+            out.append(f"\\x{ord(ch):02x}")
+        else:
+            out.append(ch)
+    return "".join(out)
 
 
 def _unescape_double_quoted(inner: str) -> str:
@@ -79,6 +107,15 @@ def _unescape_double_quoted(inner: str) -> str:
                 out.append("\r")
             elif nxt == "t":
                 out.append("\t")
+            elif nxt == "x" and i + 4 <= n:
+                hex_part = inner[i + 2 : i + 4]
+                try:
+                    out.append(chr(int(hex_part, 16)))
+                    i += 4
+                    continue
+                except ValueError:
+                    out.append("\\")
+                    out.append(nxt)
             else:
                 out.append("\\")
                 out.append(nxt)
@@ -186,7 +223,11 @@ def _find_colon(text: str) -> int:
     return -1
 
 
-def _parse_scalar(raw: str, line_no: int = 0) -> Any:
+def _parse_scalar(raw: str, line_no: int = 0, depth: int = 0) -> Any:
+    if depth > MAX_YAML_DEPTH:
+        raise KsySchemaError(
+            f"Line {line_no}: flow collection nesting exceeds the {MAX_YAML_DEPTH}-level cap"
+        )
     s = raw.strip()
     if not s:
         return ""
@@ -203,7 +244,7 @@ def _parse_scalar(raw: str, line_no: int = 0) -> Any:
         inner = s[1:-1].strip()
         if not inner:
             return []
-        return [_parse_scalar(item, line_no) for item in _split_top_level(inner)]
+        return [_parse_scalar(item, line_no, depth + 1) for item in _split_top_level(inner)]
     if s.startswith("{") and s.endswith("}"):
         inner = s[1:-1].strip()
         if not inner:
@@ -218,7 +259,9 @@ def _parse_scalar(raw: str, line_no: int = 0) -> Any:
             k_raw = pair[:c_idx].strip()
             v_raw = pair[c_idx + 1 :].strip()
             k = _parse_key(k_raw, line_no)
-            out[k] = _parse_scalar(v_raw, line_no)
+            if k in out:
+                raise KsySchemaError(f"Line {line_no}: duplicate key {k!r} in inline map")
+            out[k] = _parse_scalar(v_raw, line_no, depth + 1)
         return out
     low = s.lower()
     if low == "true":
@@ -227,7 +270,7 @@ def _parse_scalar(raw: str, line_no: int = 0) -> Any:
         return False
     if low in ("null", "~"):
         return None
-    if _INT_RE.match(s):
+    if _INT_RE.fullmatch(s):
         return _parse_int(s, line_no)
     return s
 
@@ -240,6 +283,12 @@ def _parse_key(raw: str, line_no: int) -> Any:
 
 
 def parse_yaml_subset(text: str) -> dict[str, Any]:
+    if len(text) > MAX_SPEC_TEXT_BYTES:
+        raise KsySchemaError(
+            f".ksy document is {len(text)} chars, over the {MAX_SPEC_TEXT_BYTES}-char cap"
+        )
+    if text.count("\n") > MAX_YAML_LINES:
+        raise KsySchemaError(f".ksy document exceeds the {MAX_YAML_LINES}-line cap")
     tokens: list[tuple[int, str, int]] = []
     for line_no, raw_line in enumerate(text.splitlines(), start=1):
         stripped_no_comment = _strip_comment(raw_line).rstrip()
@@ -254,15 +303,20 @@ def parse_yaml_subset(text: str) -> dict[str, Any]:
     if not tokens:
         return {}
 
-    def parse_block(idx: int, expected_indent: int) -> tuple[Any, int]:
+    def parse_block(idx: int, expected_indent: int, depth: int = 0) -> tuple[Any, int]:
+        if depth > MAX_YAML_DEPTH:
+            line_no = tokens[idx][2] if idx < len(tokens) else 0
+            raise KsySchemaError(
+                f"Line {line_no}: block nesting exceeds the {MAX_YAML_DEPTH}-level cap"
+            )
         if idx >= len(tokens):
             return {}, idx
         indent, content, line_no = tokens[idx]
         if content.startswith("- ") or content == "-":
-            return parse_list(idx, indent)
-        return parse_dict(idx, indent)
+            return parse_list(idx, indent, depth)
+        return parse_dict(idx, indent, depth)
 
-    def parse_list(idx: int, list_indent: int) -> tuple[list[Any], int]:
+    def parse_list(idx: int, list_indent: int, depth: int = 0) -> tuple[list[Any], int]:
         items: list[Any] = []
         while idx < len(tokens):
             indent, content, line_no = tokens[idx]
@@ -280,7 +334,7 @@ def parse_yaml_subset(text: str) -> dict[str, Any]:
 
             if not rest:
                 if idx < len(tokens) and tokens[idx][0] > list_indent:
-                    child, idx = parse_block(idx, tokens[idx][0])
+                    child, idx = parse_block(idx, tokens[idx][0], depth + 1)
                     items.append(child)
                 else:
                     items.append(None)
@@ -295,12 +349,12 @@ def parse_yaml_subset(text: str) -> dict[str, Any]:
                 if v_str:
                     item_dict[k] = _parse_scalar(v_str, line_no)
                 elif idx < len(tokens) and tokens[idx][0] > cont_indent:
-                    child, idx = parse_block(idx, tokens[idx][0])
+                    child, idx = parse_block(idx, tokens[idx][0], depth + 1)
                     item_dict[k] = child
                 elif idx < len(tokens) and tokens[idx][0] == cont_indent:
                     # Could be nested block only if next line is list, else empty value
                     if tokens[idx][1].startswith("- ") or tokens[idx][1] == "-":
-                        child, idx = parse_block(idx, tokens[idx][0])
+                        child, idx = parse_block(idx, tokens[idx][0], depth + 1)
                         item_dict[k] = child
                     else:
                         item_dict[k] = None
@@ -314,14 +368,19 @@ def parse_yaml_subset(text: str) -> dict[str, Any]:
                         raise KsySchemaError(
                             f"Line {tokens[idx][2]}: expected continuation indent {cont_indent}, got {key_indent}"
                         )
-                    more, idx = parse_dict(idx, key_indent)
+                    more, idx = parse_dict(idx, key_indent, depth)
+                    for mk in more:
+                        if mk in item_dict:
+                            raise KsySchemaError(
+                                f"Line {line_no}: duplicate key {mk!r} in sequence item"
+                            )
                     item_dict.update(more)
                 items.append(item_dict)
             else:
                 items.append(_parse_scalar(rest, line_no))
         return items, idx
 
-    def parse_dict(idx: int, dict_indent: int) -> tuple[dict[Any, Any], int]:
+    def parse_dict(idx: int, dict_indent: int, depth: int = 0) -> tuple[dict[Any, Any], int]:
         mapping: dict[Any, Any] = {}
         while idx < len(tokens):
             indent, content, line_no = tokens[idx]
@@ -335,14 +394,16 @@ def parse_yaml_subset(text: str) -> dict[str, Any]:
                 break
             c_idx = _find_colon(content)
             if c_idx == -1:
-                raise KsySchemaError(f"Line {line_no}: expected 'key: value', got {content!r}")
+                raise KsySchemaError(f"Line {line_no}: expected 'key: value', got {content[:64]!r}")
             k = _parse_key(content[:c_idx].strip(), line_no)
+            if k in mapping:
+                raise KsySchemaError(f"Line {line_no}: duplicate key {k!r} in mapping")
             v_str = content[c_idx + 1 :].strip()
             idx += 1
             if v_str:
                 mapping[k] = _parse_scalar(v_str, line_no)
             elif idx < len(tokens) and tokens[idx][0] > dict_indent:
-                child, idx = parse_block(idx, tokens[idx][0])
+                child, idx = parse_block(idx, tokens[idx][0], depth + 1)
                 mapping[k] = child
             elif (
                 idx < len(tokens)
@@ -350,7 +411,7 @@ def parse_yaml_subset(text: str) -> dict[str, Any]:
                 and (tokens[idx][1].startswith("- ") or tokens[idx][1] == "-")
             ):
                 # YAML allows sequence at same indent as parent mapping key
-                child, idx = parse_list(idx, dict_indent)
+                child, idx = parse_list(idx, dict_indent, depth + 1)
                 mapping[k] = child
             else:
                 mapping[k] = None
@@ -412,6 +473,11 @@ def _parse_field_item(
             contents = list(contents_raw.encode("utf-8"))
         else:
             raise KsySchemaError(f"Unsupported contents for field {fid!r}: {contents_raw!r}")
+        if len(contents) > MAX_CONTENTS_BYTES:
+            raise KsySchemaError(
+                f"Field {fid!r} contents is {len(contents)} bytes, "
+                f"over the {MAX_CONTENTS_BYTES}-byte cap"
+            )
 
     endian: Endian | None = None
     kind: ScalarKind
@@ -425,7 +491,7 @@ def _parse_field_item(
         else:
             raise KsySchemaError(f"Field {fid!r} missing 'type', 'size', or 'contents'")
     elif isinstance(raw_type, str):
-        m = _EXPLICIT_ENDIAN_RE.match(raw_type)
+        m = _EXPLICIT_ENDIAN_RE.fullmatch(raw_type)
         if m:
             base_t, end_s = m.group(1), m.group(2)
             kind = ScalarKind(base_t)
@@ -507,7 +573,7 @@ def _resolve_case_key(k: Any, enums: dict[str, dict[int, str]]) -> int:
             raise KsySchemaError(
                 f"Unknown enum entry {entry_ref!r} in enum {enum_ref!r} for switch-on case {k!r}"
             )
-        if _INT_RE.match(s):
+        if _INT_RE.fullmatch(s):
             return _parse_int(s)
     raise KsySchemaError(f"Invalid switch-on case key {k!r}")
 
@@ -770,7 +836,7 @@ def dump_ksy(spec: WireSpec) -> str:
             lines.append(f"  {ename}:")
             for k in sorted(mapping):
                 val = mapping[k]
-                if val.lower() in ("true", "false", "null", "~") or _INT_RE.match(val):
+                if val.lower() in ("true", "false", "null", "~") or _INT_RE.fullmatch(val):
                     lines.append(f'    0x{k:02x}: "{_yaml_escape_double_quoted(val)}"')
                 else:
                     lines.append(f"    0x{k:02x}: {val}")
