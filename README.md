@@ -85,6 +85,34 @@ wirespec inspect examples/samples/game_net.pcapng \
   -o game_net_report.html
 ```
 
+### 5. Dissect Frames to JSON Lines
+
+```bash
+wirespec dissect examples/samples/game_net.pcapng \
+  --spec examples/samples/game_net.ksy \
+  --limit 100
+# {"index": 1, "ts_us": 1002000, "direction": "c2s", "src": "192.168.1.50:51420",
+#  "dst": "10.0.0.10:27015", "length": 24, "opcode": 1, "message": "client_hello",
+#  "fields": {"header.magic": "0x5750", ..., "client_hello.player_name": "lunizura", ...}}
+```
+
+Frames that fail dissection are emitted as `{"error": ...}` rows and the
+exit code is 1 if any frame errored, so `dissect` drops straight into
+`jq`/CI pipelines.
+
+## Hardening & limits
+
+Captures and specs are treated as untrusted input (see `CHANGELOG.md`
+for the 0.2.0 audit). Defaults: 512 MiB capture cap (streamed in, never
+`read_bytes()` on an unbounded file), 2M packets / 100k flows, 16 MiB
+spec cap, 64 MiB max PDU, 64-level `.ksy` nesting cap, HTML reports
+render at most 1000 frames with truncation notes. TCP streams truncate
+at the first sequence gap instead of splicing across missing bytes, and
+IP fragments are skipped rather than misparsed. The reader handles
+Ethernet (incl. VLAN), raw IP, loopback, Linux cooked (SLL/SLL2),
+IPv4/IPv6 (incl. extension headers), classic pcap (µs/ns, LE/BE), and
+pcapng (EPB/SPB, `if_tsresol`).
+
 ## Running tests
 
 ```bash
