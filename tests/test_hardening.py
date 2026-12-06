@@ -541,3 +541,9 @@ def test_endianness_sanity() -> None:
     spec = game_net_spec()
     assert spec.endian == Endian.LE
     assert iot_sensor_spec().endian == Endian.BE
+
+
+def test_cli_error_terminal_escape_sanitized(tmp_path, capsys) -> None:
+    rc = cli_main(["compile", str(tmp_path / "nope\x1b[31m.ksy"), "--lang", "ksy"])
+    assert rc == 1
+    assert "\x1b" not in capsys.readouterr().err

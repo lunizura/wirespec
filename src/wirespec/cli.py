@@ -26,6 +26,18 @@ from wirespec.pcap_reader import read_flows
 from wirespec.report_html import generate_html_report
 
 
+def _sanitize_terminal(text: object) -> str:
+    """Strip ESC/control/bidi sequences from untrusted text before printing.
+
+    Spec ids, file paths and error messages can carry terminal escape
+    sequences (OSC hyperlinks/clipboard, screen clearing) from a crafted
+    spec/capture name; render anything non-printable visibly instead.
+    """
+    return "".join(
+        ch if ch in "\n\t" or ch.isprintable() else "\ufffd" for ch in str(text)
+    )
+
+
 def _load_spec_file(path: Path) -> WireSpec:
     # Bounded read: a spec is a schema, not a data file.
     with path.open("rb") as fh:
@@ -88,8 +100,8 @@ def _cmd_infer(args: argparse.Namespace) -> int:
     _write_output(rendered, args.output)
     if args.output:
         print(
-            f"Inferred {spec.id} ({spec.transport}/{spec.framing}, {len(spec.messages)} msgs) "
-            f"-> {args.output} | Oracle: {oracle.score:.2f}/100 "
+            f"Inferred {_sanitize_terminal(spec.id)} ({spec.transport}/{spec.framing}, "
+            f"{len(spec.messages)} msgs) -> {_sanitize_terminal(args.output)} | Oracle: {oracle.score:.2f}/100 "
             f"(passed={oracle.passed})"
         )
     return 0 if oracle.passed else 1
@@ -142,7 +154,8 @@ def _cmd_inspect(args: argparse.Namespace) -> int:
     html_doc = generate_html_report(spec, flows, oracle)
     _write_output(html_doc, args.output)
     if args.output:
-        print(f"Wrote HTML5 Packet Inspector -> {args.output} (Oracle {oracle.score:.2f}/100)")
+        print(f"Wrote HTML5 Packet Inspector -> {_sanitize_terminal(args.output)} "
+              f"(Oracle {oracle.score:.2f}/100)")
     return 0
 
 
@@ -196,7 +209,8 @@ def _cmd_dissect(args: argparse.Namespace) -> int:
     flows = read_flows(args.capture, port_hint=port_hint)
     if flows and all(fl.transport != spec.transport for fl in flows):
         print(
-            f"error: capture has no {spec.transport.upper()} flows for spec {spec.id!r}",
+            f"error: capture has no {spec.transport.upper()} flows for spec "
+            f"{_sanitize_terminal(spec.id)!r}",
             file=sys.stderr,
         )
         return 1
@@ -319,7 +333,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     except BrokenPipeError:
         return 1
     except (WireSpecError, OSError) as exc:
-        print(f"error: {exc}", file=sys.stderr)
+        print(f"error: {_sanitize_terminal(exc)}", file=sys.stderr)
         return 1
 
 
