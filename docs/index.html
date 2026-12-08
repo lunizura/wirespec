@@ -1,0 +1,111 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8"/>
+<meta name="viewport" content="width=device-width, initial-scale=1"/>
+<title>GameNet Binary Protocol — wirespec Inspector</title>
+<style>
+  :root {
+    --bg: #0b1120; --panel: #111827; --border: #1e293b; --text: #e2e8f0;
+    --muted: #94a3b8; --accent: #38bdf8; --c2s: #22c55e; --s2c: #a855f7;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; font-family: system-ui, -apple-system, sans-serif; background: var(--bg); color: var(--text); padding: 24px; }
+  .wrap { max-width: 1180px; margin: 0 auto; }
+  .hero { background: var(--panel); border: 1px solid var(--border); border-radius: 12px; padding: 20px; margin-bottom: 20px; }
+  .hero h1 { margin: 0 0 8px 0; font-size: 22px; }
+  .pills { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
+  .pill { background: #1e293b; border: 1px solid #334155; border-radius: 999px; padding: 4px 12px; font-size: 12px; color: #cbd5e1; }
+  .pill.score { border-color: var(--accent); color: var(--accent); font-weight: 600; }
+  .card { background: var(--panel); border: 1px solid var(--border); border-radius: 12px; padding: 18px; margin-bottom: 20px; }
+  .card h2 { margin: 0 0 12px 0; font-size: 16px; color: var(--accent); }
+  .toolbar { display: flex; gap: 8px; margin-bottom: 12px; }
+  .btn { background: #1e293b; color: var(--text); border: 1px solid #334155; border-radius: 6px; padding: 6px 12px; cursor: pointer; font-size: 12px; }
+  .btn:hover { border-color: var(--accent); }
+  .pkt-card { border: 1px solid var(--border); border-radius: 8px; margin-bottom: 8px; background: #0f172a; }
+  .pkt-card summary { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; padding: 10px 14px; cursor: pointer; font-size: 13px; }
+  .pkt-idx { color: var(--muted); font-family: ui-monospace, monospace; }
+  .badge { padding: 2px 8px; border-radius: 4px; font-size: 11px; font-weight: 600; }
+  .dir-c2s { background: rgba(34,197,94,.15); color: var(--c2s); }
+  .dir-s2c { background: rgba(168,85,247,.15); color: var(--s2c); }
+  .ep { color: var(--muted); font-family: ui-monospace, monospace; font-size: 12px; }
+  .msg-name { color: var(--accent); font-weight: 600; }
+  .pkt-meta { margin-left: auto; color: var(--muted); font-size: 12px; font-family: ui-monospace, monospace; }
+  .pkt-body { padding: 12px 14px; border-top: 1px solid var(--border); }
+  .grid-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
+  @media (max-width: 860px) { .grid-2 { grid-template-columns: 1fr; } }
+  table { width: 100%; border-collapse: collapse; font-size: 12px; }
+  th, td { text-align: left; padding: 6px 8px; border-bottom: 1px solid var(--border); }
+  th { color: var(--muted); font-weight: 600; }
+  pre.hex { background: #020617; border: 1px solid var(--border); border-radius: 6px; padding: 10px; font-size: 11px; overflow-x: auto; color: #cbd5e1; margin: 0; }
+  .err-box { background: rgba(239,68,68,.15); border: 1px solid #ef4444; color: #fecaca; padding: 8px; border-radius: 6px; margin-bottom: 10px; font-size: 12px; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="hero">
+    <h1>GameNet Binary Protocol <span style="color:#64748b">(game_net)</span></h1>
+    <div class="pills">
+      <span class="pill score">Oracle Score: 100.00 / 100</span>
+      <span class="pill">Transport: TCP : 27015</span>
+      <span class="pill">Endian: LE</span>
+      <span class="pill">Framing: length_prefix</span>
+      <span class="pill">Messages: 4</span>
+      <span class="pill">Frames: 8</span>
+      <span class="pill">Gate 1 Coverage: PASS (100%)</span><span class="pill">Gate 2 Lua: PASS (100%)</span><span class="pill">Gate 3 Fuzzer: PASS (100%)</span>
+    </div>
+  </div>
+
+  <div class="card">
+    <h2>Protocol State Machine</h2>
+    <svg viewBox="0 0 760 280" width="100%" height="280" xmlns="http://www.w3.org/2000/svg">
+<defs>
+<marker id="ws-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+<path d="M 0 1 L 10 5 L 0 9 z" fill="#38bdf8"/>
+</marker>
+</defs>
+<rect x="314.0" y="30.0" width="132" height="36" rx="8" fill="#1e293b" stroke="#38bdf8" stroke-width="1.5"/>
+<text x="380.0" y="52.0" fill="#f1f5f9" font-size="12" text-anchor="middle" font-family="ui-monospace, monospace">client_hello</text>
+<rect x="564.0" y="122.0" width="132" height="36" rx="8" fill="#1e293b" stroke="#38bdf8" stroke-width="1.5"/>
+<text x="630.0" y="144.0" fill="#f1f5f9" font-size="12" text-anchor="middle" font-family="ui-monospace, monospace">server_welcome</text>
+<rect x="314.0" y="214.0" width="132" height="36" rx="8" fill="#1e293b" stroke="#38bdf8" stroke-width="1.5"/>
+<text x="380.0" y="236.0" fill="#f1f5f9" font-size="12" text-anchor="middle" font-family="ui-monospace, monospace">pos_sync</text>
+<rect x="64.0" y="122.0" width="132" height="36" rx="8" fill="#1e293b" stroke="#38bdf8" stroke-width="1.5"/>
+<text x="130.0" y="144.0" fill="#f1f5f9" font-size="12" text-anchor="middle" font-family="ui-monospace, monospace">ping_ack</text>
+</svg>
+  </div>
+
+  <div class="card">
+    <h2>Packet Sequence Waterfall &amp; Byte-Tree Inspector</h2>
+    <div class="toolbar">
+      <button class="btn" type="button" onclick="filterDir('all')">All (8)</button>
+      <button class="btn" type="button" onclick="filterDir('c2s')">Client &rarr; Server</button>
+      <button class="btn" type="button" onclick="filterDir('s2c')">Server &rarr; Client</button>
+    </div>
+    <details class="pkt-card" data-dir="c2s"><summary><span class="pkt-idx">#1</span><span class="badge dir-c2s">C2S &rarr;</span><span class="ep">192.168.1.50:51420 &rarr; 10.0.0.10:27015</span><span class="msg-name">client_hello (0x01)</span><span class="pkt-meta">24 B &middot; t=1002000 us</span></summary><div class="pkt-body"><div class="grid-2"><div><h4>Wireshark Byte-Tree</h4><table><thead><tr><th>Field</th><th>Off</th><th>Len</th><th>Value</th></tr></thead><tbody><tr><td><code>header.magic</code></td><td>0</td><td>2</td><td><code>57 50</code></td></tr><tr><td><code>header.payload_len</code></td><td>2</td><td>2</td><td><code>13</code></td></tr><tr><td><code>header.opcode</code></td><td>4</td><td>1</td><td><code>1</code></td></tr><tr><td><code>header.seq</code></td><td>5</td><td>2</td><td><code>1</code></td></tr><tr><td><code>client_hello.protocol_ver</code></td><td>7</td><td>4</td><td><code>42</code></td></tr><tr><td><code>client_hello.name_len</code></td><td>11</td><td>1</td><td><code>8</code></td></tr><tr><td><code>client_hello.player_name</code></td><td>12</td><td>8</td><td><code>lunizura</code></td></tr><tr><td><code>trailer.checksum_crc32</code></td><td>20</td><td>4</td><td><code>1575516865</code></td></tr></tbody></table></div><div><h4>Hex / ASCII Dump</h4><pre class="hex">0000  57 50 0d 00 01 01 00 2a 00 00 00 08 6c 75 6e 69  |WP.....*....luni|
+0010  7a 75 72 61 c1 7a e8 5d                          |zura.z.]|</pre></div></div></div></details><details class="pkt-card" data-dir="s2c"><summary><span class="pkt-idx">#2</span><span class="badge dir-s2c">&larr; S2C</span><span class="ep">10.0.0.10:27015 &rarr; 192.168.1.50:51420</span><span class="msg-name">server_welcome (0x02)</span><span class="pkt-meta">19 B &middot; t=1003000 us</span></summary><div class="pkt-body"><div class="grid-2"><div><h4>Wireshark Byte-Tree</h4><table><thead><tr><th>Field</th><th>Off</th><th>Len</th><th>Value</th></tr></thead><tbody><tr><td><code>header.magic</code></td><td>0</td><td>2</td><td><code>57 50</code></td></tr><tr><td><code>header.payload_len</code></td><td>2</td><td>2</td><td><code>8</code></td></tr><tr><td><code>header.opcode</code></td><td>4</td><td>1</td><td><code>2</code></td></tr><tr><td><code>header.seq</code></td><td>5</td><td>2</td><td><code>1</code></td></tr><tr><td><code>server_welcome.session_id</code></td><td>7</td><td>4</td><td><code>3405691582</code></td></tr><tr><td><code>server_welcome.tick_rate</code></td><td>11</td><td>4</td><td><code>60.0000</code></td></tr><tr><td><code>trailer.checksum_crc32</code></td><td>15</td><td>4</td><td><code>1950623714</code></td></tr></tbody></table></div><div><h4>Hex / ASCII Dump</h4><pre class="hex">0000  57 50 08 00 02 01 00 be ba fe ca 00 00 70 42 e2  |WP...........pB.|
+0010  27 44 74                                         |&#x27;Dt|</pre></div></div></div></details><details class="pkt-card" data-dir="c2s"><summary><span class="pkt-idx">#3</span><span class="badge dir-c2s">C2S &rarr;</span><span class="ep">192.168.1.50:51420 &rarr; 10.0.0.10:27015</span><span class="msg-name">pos_sync (0x03)</span><span class="pkt-meta">23 B &middot; t=1004600 us</span></summary><div class="pkt-body"><div class="grid-2"><div><h4>Wireshark Byte-Tree</h4><table><thead><tr><th>Field</th><th>Off</th><th>Len</th><th>Value</th></tr></thead><tbody><tr><td><code>header.magic</code></td><td>0</td><td>2</td><td><code>57 50</code></td></tr><tr><td><code>header.payload_len</code></td><td>2</td><td>2</td><td><code>12</code></td></tr><tr><td><code>header.opcode</code></td><td>4</td><td>1</td><td><code>3</code></td></tr><tr><td><code>header.seq</code></td><td>5</td><td>2</td><td><code>2</code></td></tr><tr><td><code>pos_sync.x</code></td><td>7</td><td>4</td><td><code>12.5000</code></td></tr><tr><td><code>pos_sync.y</code></td><td>11</td><td>4</td><td><code>4.0000</code></td></tr><tr><td><code>pos_sync.z</code></td><td>15</td><td>4</td><td><code>-3.2500</code></td></tr><tr><td><code>trailer.checksum_crc32</code></td><td>19</td><td>4</td><td><code>474086558</code></td></tr></tbody></table></div><div><h4>Hex / ASCII Dump</h4><pre class="hex">0000  57 50 0c 00 03 02 00 00 00 48 41 00 00 80 40 00  |WP.......HA...@.|
+0010  00 50 c0 9e fc 41 1c                             |.P...A.|</pre></div></div></div></details><details class="pkt-card" data-dir="s2c"><summary><span class="pkt-idx">#4</span><span class="badge dir-s2c">&larr; S2C</span><span class="ep">10.0.0.10:27015 &rarr; 192.168.1.50:51420</span><span class="msg-name">ping_ack (0x04)</span><span class="pkt-meta">15 B &middot; t=1005750 us</span></summary><div class="pkt-body"><div class="grid-2"><div><h4>Wireshark Byte-Tree</h4><table><thead><tr><th>Field</th><th>Off</th><th>Len</th><th>Value</th></tr></thead><tbody><tr><td><code>header.magic</code></td><td>0</td><td>2</td><td><code>57 50</code></td></tr><tr><td><code>header.payload_len</code></td><td>2</td><td>2</td><td><code>4</code></td></tr><tr><td><code>header.opcode</code></td><td>4</td><td>1</td><td><code>4</code></td></tr><tr><td><code>header.seq</code></td><td>5</td><td>2</td><td><code>2</code></td></tr><tr><td><code>ping_ack.nonce</code></td><td>7</td><td>4</td><td><code>287454020</code></td></tr><tr><td><code>trailer.checksum_crc32</code></td><td>11</td><td>4</td><td><code>2552551782</code></td></tr></tbody></table></div><div><h4>Hex / ASCII Dump</h4><pre class="hex">0000  57 50 04 00 04 02 00 44 33 22 11 66 d9 24 98     |WP.....D3&quot;.f.$.|</pre></div></div></div></details><details class="pkt-card" data-dir="c2s"><summary><span class="pkt-idx">#5</span><span class="badge dir-c2s">C2S &rarr;</span><span class="ep">192.168.1.50:51420 &rarr; 10.0.0.10:27015</span><span class="msg-name">pos_sync (0x03)</span><span class="pkt-meta">23 B &middot; t=1006750 us</span></summary><div class="pkt-body"><div class="grid-2"><div><h4>Wireshark Byte-Tree</h4><table><thead><tr><th>Field</th><th>Off</th><th>Len</th><th>Value</th></tr></thead><tbody><tr><td><code>header.magic</code></td><td>0</td><td>2</td><td><code>57 50</code></td></tr><tr><td><code>header.payload_len</code></td><td>2</td><td>2</td><td><code>12</code></td></tr><tr><td><code>header.opcode</code></td><td>4</td><td>1</td><td><code>3</code></td></tr><tr><td><code>header.seq</code></td><td>5</td><td>2</td><td><code>3</code></td></tr><tr><td><code>pos_sync.x</code></td><td>7</td><td>4</td><td><code>14.0000</code></td></tr><tr><td><code>pos_sync.y</code></td><td>11</td><td>4</td><td><code>4.0000</code></td></tr><tr><td><code>pos_sync.z</code></td><td>15</td><td>4</td><td><code>-2.5000</code></td></tr><tr><td><code>trailer.checksum_crc32</code></td><td>19</td><td>4</td><td><code>4076545850</code></td></tr></tbody></table></div><div><h4>Hex / ASCII Dump</h4><pre class="hex">0000  57 50 0c 00 03 03 00 00 00 60 41 00 00 80 40 00  |WP.......`A...@.|
+0010  00 20 c0 3a 27 fb f2                             |. .:&#x27;..|</pre></div></div></div></details><details class="pkt-card" data-dir="s2c"><summary><span class="pkt-idx">#6</span><span class="badge dir-s2c">&larr; S2C</span><span class="ep">10.0.0.10:27015 &rarr; 192.168.1.50:51420</span><span class="msg-name">ping_ack (0x04)</span><span class="pkt-meta">15 B &middot; t=1007750 us</span></summary><div class="pkt-body"><div class="grid-2"><div><h4>Wireshark Byte-Tree</h4><table><thead><tr><th>Field</th><th>Off</th><th>Len</th><th>Value</th></tr></thead><tbody><tr><td><code>header.magic</code></td><td>0</td><td>2</td><td><code>57 50</code></td></tr><tr><td><code>header.payload_len</code></td><td>2</td><td>2</td><td><code>4</code></td></tr><tr><td><code>header.opcode</code></td><td>4</td><td>1</td><td><code>4</code></td></tr><tr><td><code>header.seq</code></td><td>5</td><td>2</td><td><code>3</code></td></tr><tr><td><code>ping_ack.nonce</code></td><td>7</td><td>4</td><td><code>1432778632</code></td></tr><tr><td><code>trailer.checksum_crc32</code></td><td>11</td><td>4</td><td><code>4258558441</code></td></tr></tbody></table></div><div><h4>Hex / ASCII Dump</h4><pre class="hex">0000  57 50 04 00 04 03 00 88 77 66 55 e9 71 d4 fd     |WP......wfU.q..|</pre></div></div></div></details><details class="pkt-card" data-dir="c2s"><summary><span class="pkt-idx">#7</span><span class="badge dir-c2s">C2S &rarr;</span><span class="ep">192.168.1.50:51420 &rarr; 10.0.0.10:27015</span><span class="msg-name">pos_sync (0x03)</span><span class="pkt-meta">23 B &middot; t=1008750 us</span></summary><div class="pkt-body"><div class="grid-2"><div><h4>Wireshark Byte-Tree</h4><table><thead><tr><th>Field</th><th>Off</th><th>Len</th><th>Value</th></tr></thead><tbody><tr><td><code>header.magic</code></td><td>0</td><td>2</td><td><code>57 50</code></td></tr><tr><td><code>header.payload_len</code></td><td>2</td><td>2</td><td><code>12</code></td></tr><tr><td><code>header.opcode</code></td><td>4</td><td>1</td><td><code>3</code></td></tr><tr><td><code>header.seq</code></td><td>5</td><td>2</td><td><code>4</code></td></tr><tr><td><code>pos_sync.x</code></td><td>7</td><td>4</td><td><code>15.5000</code></td></tr><tr><td><code>pos_sync.y</code></td><td>11</td><td>4</td><td><code>4.5000</code></td></tr><tr><td><code>pos_sync.z</code></td><td>15</td><td>4</td><td><code>-1.7500</code></td></tr><tr><td><code>trailer.checksum_crc32</code></td><td>19</td><td>4</td><td><code>2883188126</code></td></tr></tbody></table></div><div><h4>Hex / ASCII Dump</h4><pre class="hex">0000  57 50 0c 00 03 04 00 00 00 78 41 00 00 90 40 00  |WP.......xA...@.|
+0010  00 e0 bf 9e f5 d9 ab                             |.......|</pre></div></div></div></details><details class="pkt-card" data-dir="s2c"><summary><span class="pkt-idx">#8</span><span class="badge dir-s2c">&larr; S2C</span><span class="ep">10.0.0.10:27015 &rarr; 192.168.1.50:51420</span><span class="msg-name">ping_ack (0x04)</span><span class="pkt-meta">15 B &middot; t=1009750 us</span></summary><div class="pkt-body"><div class="grid-2"><div><h4>Wireshark Byte-Tree</h4><table><thead><tr><th>Field</th><th>Off</th><th>Len</th><th>Value</th></tr></thead><tbody><tr><td><code>header.magic</code></td><td>0</td><td>2</td><td><code>57 50</code></td></tr><tr><td><code>header.payload_len</code></td><td>2</td><td>2</td><td><code>4</code></td></tr><tr><td><code>header.opcode</code></td><td>4</td><td>1</td><td><code>4</code></td></tr><tr><td><code>header.seq</code></td><td>5</td><td>2</td><td><code>4</code></td></tr><tr><td><code>ping_ack.nonce</code></td><td>7</td><td>4</td><td><code>2578103244</code></td></tr><tr><td><code>trailer.checksum_crc32</code></td><td>11</td><td>4</td><td><code>2576349126</code></td></tr></tbody></table></div><div><h4>Hex / ASCII Dump</h4><pre class="hex">0000  57 50 04 00 04 04 00 cc bb aa 99 c6 f7 8f 99     |WP.............|</pre></div></div></div></details>
+  </div>
+
+  <div class="card">
+    <h2>Inferred Wire Schema</h2>
+    <table>
+      <thead><tr><th>Scope</th><th>Field</th><th>Type</th><th>Role / Size</th></tr></thead>
+      <tbody><tr><td>header</td><td><code>magic</code></td><td>bytes</td><td>magic</td></tr><tr><td>header</td><td><code>payload_len</code></td><td>u2</td><td>length</td></tr><tr><td>header</td><td><code>opcode</code></td><td>u1</td><td>opcode</td></tr><tr><td>header</td><td><code>seq</code></td><td>u2</td><td>seq</td></tr><tr><td>client_hello (0x01)</td><td><code>protocol_ver</code></td><td>u4</td><td>-</td></tr><tr><td>client_hello (0x01)</td><td><code>name_len</code></td><td>u1</td><td>-</td></tr><tr><td>client_hello (0x01)</td><td><code>player_name</code></td><td>str</td><td>name_len</td></tr><tr><td>server_welcome (0x02)</td><td><code>session_id</code></td><td>u4</td><td>-</td></tr><tr><td>server_welcome (0x02)</td><td><code>tick_rate</code></td><td>f4</td><td>-</td></tr><tr><td>pos_sync (0x03)</td><td><code>x</code></td><td>f4</td><td>-</td></tr><tr><td>pos_sync (0x03)</td><td><code>y</code></td><td>f4</td><td>-</td></tr><tr><td>pos_sync (0x03)</td><td><code>z</code></td><td>f4</td><td>-</td></tr><tr><td>ping_ack (0x04)</td><td><code>nonce</code></td><td>u4</td><td>-</td></tr><tr><td>trailer</td><td><code>checksum_crc32</code></td><td>u4</td><td>crc32</td></tr></tbody>
+    </table>
+  </div>
+</div>
+<script>
+function filterDir(dir) {
+  var cards = document.querySelectorAll('.pkt-card');
+  for (var i = 0; i < cards.length; i++) {
+    var d = cards[i].getAttribute('data-dir');
+    cards[i].style.display = (dir === 'all' || d === dir) ? '' : 'none';
+  }
+}
+</script>
+</body>
+</html>
