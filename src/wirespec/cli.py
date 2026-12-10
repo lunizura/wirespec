@@ -33,9 +33,7 @@ def _sanitize_terminal(text: object) -> str:
     sequences (OSC hyperlinks/clipboard, screen clearing) from a crafted
     spec/capture name; render anything non-printable visibly instead.
     """
-    return "".join(
-        ch if ch in "\n\t" or ch.isprintable() else "\ufffd" for ch in str(text)
-    )
+    return "".join(ch if ch in "\n\t" or ch.isprintable() else "\ufffd" for ch in str(text))
 
 
 def _load_spec_file(path: Path) -> WireSpec:
@@ -154,8 +152,10 @@ def _cmd_inspect(args: argparse.Namespace) -> int:
     html_doc = generate_html_report(spec, flows, oracle)
     _write_output(html_doc, args.output)
     if args.output:
-        print(f"Wrote HTML5 Packet Inspector -> {_sanitize_terminal(args.output)} "
-              f"(Oracle {oracle.score:.2f}/100)")
+        print(
+            f"Wrote HTML5 Packet Inspector -> {_sanitize_terminal(args.output)} "
+            f"(Oracle {oracle.score:.2f}/100)"
+        )
     return 0
 
 
