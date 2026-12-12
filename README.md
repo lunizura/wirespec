@@ -85,6 +85,13 @@ wirespec inspect examples/samples/game_net.pcapng \
   -o game_net_report.html
 ```
 
+## Running tests
+
+```bash
+pip install -e ".[dev]"
+pytest
+```
+
 ## License
 
 MIT — Copyright (c) 2026 lunizura.

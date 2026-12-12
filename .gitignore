@@ -15,3 +15,7 @@ build/
 !examples/samples/*.pcap
 !examples/samples/*.pcapng
 !examples/samples/*.ksy
+
+# Environment
+.env
+*.env
